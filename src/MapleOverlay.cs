@@ -23,8 +23,8 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("枫语幕")]
 [assembly: AssemblyProduct("枫语幕")]
-[assembly: AssemblyVersion("4.4.6.0")]
-[assembly: AssemblyFileVersion("4.4.6.0")]
+[assembly: AssemblyVersion("5.0.0.0")]
+[assembly: AssemblyFileVersion("5.0.0.0")]
 
 namespace MapleOverlay
 {
@@ -3749,6 +3749,11 @@ namespace MapleOverlay
         // geometry and identity, never OCR and never the network.
         private readonly MapleWindowTracker mapleWindows = new MapleWindowTracker();
         private readonly System.Windows.Forms.Timer mapleWindowTimer = new System.Windows.Forms.Timer();
+        // v5.0: reads the fixed HP/MP/EXP artwork by colour coverage once per second. This is
+        // deliberately a separate clock from translation so a slow OCR pass cannot stall it.
+        private readonly System.Windows.Forms.Timer gameStatusTimer = new System.Windows.Forms.Timer();
+        private Label gameStatusLabel;
+        private GameStatusSnapshot gameStatus;
         private string lastLockNotice = "";
         // v4.0 acceptance metrics, published in last_run.txt.
         private long benchmarkFirstVisibleMs;
@@ -3884,6 +3889,8 @@ namespace MapleOverlay
             // work performed while idle, and it never OCRs and never calls the network.
             mapleWindowTimer.Interval = MapleWindowTracker.PollIntervalMs;
             mapleWindowTimer.Tick += delegate { PollMapleWindow(); };
+            gameStatusTimer.Interval = 1000;
+            gameStatusTimer.Tick += async delegate { await PollGameStatusAsync(); };
             displayedSceneTimer.Interval = 600;
             displayedSceneTimer.Tick += async delegate { await RetireChangedSceneAsync(false); };
             if (!imageTestOnly && !Program.Benchmark && !Program.BenchmarkUi) displayedSceneTimer.Start();
@@ -4719,7 +4726,7 @@ namespace MapleOverlay
         private void BuildTray()
         {
             tray.Icon = Program.AppIcon;
-            tray.Text = "枫语幕 v4.4.6";
+            tray.Text = "枫语幕 v5.0 beta";
             tray.Visible = true;
             ContextMenuStrip menu = new ContextMenuStrip();
             ToolStripMenuItem main = new ToolStripMenuItem("打开主界面");
@@ -4768,8 +4775,8 @@ namespace MapleOverlay
                 tray.Visible = false;
                 tray.Icon = Program.AppIcon;
                 tray.Text = GraphicsWindowCapture.LastFrameWidth > 0
-                    ? "枫语幕 v4.4.6 · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
-                    : "枫语幕 v4.4.6（内存待机）";
+                    ? "枫语幕 v5.0 beta · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
+                    : "枫语幕 v5.0 beta（内存待机）";
                 tray.Visible = true;
                 Program.LogRuntimeEvent("tray-register-request", "localVisible=" + tray.Visible + " shellPresence=unverified");
             }
@@ -5019,7 +5026,7 @@ namespace MapleOverlay
             ShowCurrentTranslations();
             if (continuousTranslationEnabled)
                 continuousTranslationSuppressedUntilUtc = DateTime.UtcNow.AddSeconds(3);
-            tray.Text = "枫语幕 v4.4.6";
+            tray.Text = "枫语幕 v5.0 beta";
         }
 
         private Task ShowTranslationAsync()
@@ -11554,6 +11561,60 @@ private Rectangle FindCursorPanelCrop(
             finally { sceneCheckBusy = false; }
         }
 
+        // v5.0 status panel: one capture per second, colour-coverage bars, no OCR. Runs only
+        // while a MapleStory client is locked, so an idle overlay never touches the screen.
+        private async Task PollGameStatusAsync()
+        {
+            if (shuttingDown || mapleWindows.State != MapleWindowState.Locked) return;
+            WindowCaptureFrame frame = null;
+            try
+            {
+                frame = await CaptureSceneFrameWithoutOverlayAsync();
+                if (frame == null || frame.Bitmap == null) return;
+                gameStatus = GameStatusReader.Read(frame.Bitmap);
+                UpdateGameStatusLabel();
+            }
+            catch { }
+            finally
+            {
+                if (frame != null) frame.Dispose();
+            }
+        }
+
+        private void UpdateGameStatusLabel()
+        {
+            if (!gameStatus.Any)
+            {
+                if (gameStatusLabel != null) gameStatusLabel.Visible = false;
+                return;
+            }
+            if (gameStatusLabel == null)
+            {
+                gameStatusLabel = new Label();
+                gameStatusLabel.AutoSize = false;
+                gameStatusLabel.Size = new System.Drawing.Size(340, 30);
+                gameStatusLabel.BackColor = Color.FromArgb(175, 14, 18, 26);
+                gameStatusLabel.ForeColor = Color.White;
+                gameStatusLabel.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+                gameStatusLabel.TextAlign = ContentAlignment.MiddleCenter;
+                gameStatusLabel.Visible = false;
+                Controls.Add(gameStatusLabel);
+            }
+            gameStatusLabel.Text = "HP " + StatusPercent(gameStatus.HpValid, gameStatus.HpFill) +
+                "   MP " + StatusPercent(gameStatus.MpValid, gameStatus.MpFill) +
+                "   EXP " + StatusPercent(gameStatus.ExpValid, gameStatus.ExpFill);
+            gameStatusLabel.Location = new System.Drawing.Point(
+                Math.Max(0, ClientSize.Width - gameStatusLabel.Width - 12),
+                Math.Max(0, ClientSize.Height - gameStatusLabel.Height - 12));
+            gameStatusLabel.Visible = true;
+            gameStatusLabel.BringToFront();
+        }
+
+        private static string StatusPercent(bool valid, float fill)
+        {
+            return valid ? (fill * 100f).ToString("0", CultureInfo.InvariantCulture) + "%" : "--";
+        }
+
         private void PollMapleWindow()
         {
             if (IsHandleCreated && InvokeRequired)
@@ -11570,6 +11631,17 @@ private Rectangle FindCursorPanelCrop(
         private void PollMapleWindowCore()
         {
             mapleWindows.Poll();
+            // v5.0: the status panel follows the lock state. It never samples while the client
+            // is unlocked, so a closed game costs one disabled timer per second at most.
+            if (mapleWindows.State == MapleWindowState.Locked)
+            {
+                if (!gameStatusTimer.Enabled) gameStatusTimer.Start();
+            }
+            else if (gameStatusTimer.Enabled)
+            {
+                gameStatusTimer.Stop();
+                if (gameStatusLabel != null) gameStatusLabel.Visible = false;
+            }
             string notice = mapleWindows.Diagnostic;
             if (notice == lastLockNotice) return;
             lastLockNotice = notice;
@@ -12571,6 +12643,8 @@ private static Color ContrastInk(Color background)
             continuousTranslationTimer.Dispose();
             mapleWindowTimer.Stop();
             mapleWindowTimer.Dispose();
+            gameStatusTimer.Stop();
+            gameStatusTimer.Dispose();
             displayedSceneTimer.Stop(); displayedSceneTimer.Dispose();
             ClearFusionAssets();
             // The scaled label fonts are GDI+ objects owned by this form: disposing them here keeps

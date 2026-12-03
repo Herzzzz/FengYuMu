@@ -454,6 +454,40 @@ namespace MapleOverlay
             return new Version(version.Major, version.Minor, Math.Max(0, version.Build), Math.Max(0, version.Revision));
         }
 
+        // Lightweight startup probe: resolves the newest tag without downloading the ZIP.
+        // The full PrepareLatestAsync stays behind the button so startup never blocks on
+        // a 1.6 MB transfer. Empty string means "could not determine".
+        internal static Task<string> CheckLatestTagAsync()
+        {
+            return Task.Run(delegate
+            {
+                string best = "";
+                Version bestVersion = null;
+                try
+                {
+                    string official = ResolveLatestTag();
+                    best = official;
+                    bestVersion = ParseReleaseVersion(official);
+                }
+                catch { }
+                try
+                {
+                    MirrorReleaseManifest mirror = TryLoadDomesticMirrorManifest();
+                    if (mirror != null && !String.IsNullOrEmpty(mirror.Tag))
+                    {
+                        Version mirrorVersion = ParseReleaseVersion(mirror.Tag);
+                        if (bestVersion == null || mirrorVersion > bestVersion)
+                        {
+                            best = mirror.Tag;
+                            bestVersion = mirrorVersion;
+                        }
+                    }
+                }
+                catch { }
+                return best ?? "";
+            });
+        }
+
         private static void WaitForOldProcess(int processId)
         {
             if (processId <= 0 || processId == Process.GetCurrentProcess().Id) return;

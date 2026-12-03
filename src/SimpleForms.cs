@@ -1295,7 +1295,7 @@ namespace MapleOverlay
             overlay = owner;
             AutoScaleDimensions = new SizeF(96.0f, 96.0f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "枫语幕 v4.4.6";
+            Text = "枫语幕 v5.0 beta";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
@@ -1354,6 +1354,24 @@ namespace MapleOverlay
             update.Click += async delegate {
                 if (overlay != null) await overlay.InstallLatestApplicationAsync(update);
             };
+            // Startup probe: surface the newer tag on the button itself instead of making the
+            // player click to discover it. The ZIP transfer still only starts on click, and a
+            // failed probe leaves the button as the plain "检查更新".
+            Task updateProbe = Task.Run(async delegate {
+                string tag = "";
+                try { tag = await ApplicationUpdater.CheckLatestTagAsync(); } catch { return; }
+                if (String.IsNullOrEmpty(tag)) return;
+                try {
+                    Version latest = ApplicationUpdater.ParseReleaseVersion(tag);
+                    Version running = typeof(ApplicationUpdater).Assembly.GetName().Version;
+                    if (latest <= running) return;
+                    update.BeginInvoke(new Action(delegate {
+                        if (update.IsDisposed) return;
+                        update.Text = "发现 " + tag + " · 点击更新";
+                        update.ForeColor = Color.FromArgb(178, 34, 52);
+                    }));
+                } catch { }
+            });
             CircleActionButton start = new CircleActionButton {
                 Text = "开始翻译", ForeColor = Color.White,
                 Font = new Font("Microsoft YaHei UI", 20.0f, FontStyle.Bold),
