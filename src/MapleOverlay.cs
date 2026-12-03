@@ -23,8 +23,8 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("枫语幕")]
 [assembly: AssemblyProduct("枫语幕")]
-[assembly: AssemblyVersion("5.0.0.0")]
-[assembly: AssemblyFileVersion("5.0.0.0")]
+[assembly: AssemblyVersion("5.0.0.2")]
+[assembly: AssemblyFileVersion("5.0.0.2")]
 
 namespace MapleOverlay
 {
@@ -3754,6 +3754,10 @@ namespace MapleOverlay
         private readonly System.Windows.Forms.Timer gameStatusTimer = new System.Windows.Forms.Timer();
         private Label gameStatusLabel;
         private GameStatusSnapshot gameStatus;
+        private bool gameInventoryOpen;
+        private float gameBuffPresence;
+        private string gameMesos = "";
+        private int gameStatusTick;
         private string lastLockNotice = "";
         // v4.0 acceptance metrics, published in last_run.txt.
         private long benchmarkFirstVisibleMs;
@@ -4726,7 +4730,7 @@ namespace MapleOverlay
         private void BuildTray()
         {
             tray.Icon = Program.AppIcon;
-            tray.Text = "枫语幕 v5.0 beta";
+            tray.Text = "枫语幕 v5.0 beta 2";
             tray.Visible = true;
             ContextMenuStrip menu = new ContextMenuStrip();
             ToolStripMenuItem main = new ToolStripMenuItem("打开主界面");
@@ -4775,8 +4779,8 @@ namespace MapleOverlay
                 tray.Visible = false;
                 tray.Icon = Program.AppIcon;
                 tray.Text = GraphicsWindowCapture.LastFrameWidth > 0
-                    ? "枫语幕 v5.0 beta · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
-                    : "枫语幕 v5.0 beta（内存待机）";
+                    ? "枫语幕 v5.0 beta 2 · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
+                    : "枫语幕 v5.0 beta 2（内存待机）";
                 tray.Visible = true;
                 Program.LogRuntimeEvent("tray-register-request", "localVisible=" + tray.Visible + " shellPresence=unverified");
             }
@@ -5026,7 +5030,7 @@ namespace MapleOverlay
             ShowCurrentTranslations();
             if (continuousTranslationEnabled)
                 continuousTranslationSuppressedUntilUtc = DateTime.UtcNow.AddSeconds(3);
-            tray.Text = "枫语幕 v5.0 beta";
+            tray.Text = "枫语幕 v5.0 beta 2";
         }
 
         private Task ShowTranslationAsync()
@@ -11572,6 +11576,17 @@ private Rectangle FindCursorPanelCrop(
                 frame = await CaptureSceneFrameWithoutOverlayAsync();
                 if (frame == null || frame.Bitmap == null) return;
                 gameStatus = GameStatusReader.Read(frame.Bitmap);
+                InventoryLayout layout = InventoryReader.Locate(frame.Bitmap);
+                gameInventoryOpen = layout.WindowFound;
+                gameBuffPresence = InventoryReader.BuffPresence(frame.Bitmap, layout.BuffStrip);
+                // Mesos needs OCR and only exists while the bag is open; throttle it. A missing
+                // Paddle component leaves the previous value rather than blanking the readout.
+                if (gameInventoryOpen && gameStatusTick % 3 == 0)
+                {
+                    string mesos = await TryReadMesosAsync(frame.Bitmap, layout.MesosStrip);
+                    if (!String.IsNullOrEmpty(mesos)) gameMesos = mesos;
+                }
+                gameStatusTick++;
                 UpdateGameStatusLabel();
             }
             catch { }
@@ -11580,7 +11595,33 @@ private Rectangle FindCursorPanelCrop(
                 if (frame != null) frame.Dispose();
             }
         }
-
+        private async Task<string> TryReadMesosAsync(Bitmap frame, Rectangle strip)
+        {
+            if (frame == null || primaryOcr == null || primaryOcr.UseWindows) return "";
+            if (strip.Width < 20 || strip.Height < 6) return "";
+            Bitmap enlarged = null;
+            try
+            {
+                // In-game digits are ~10 px tall, so the strip is enlarged before OCR.
+                enlarged = UiNumberReader.CropForOcr(frame, strip, 8f);
+                if (enlarged == null) return "";
+                OcrResult result = await primaryOcr.RecognizeAsync(enlarged, CancellationToken.None);
+                foreach (OcrLine line in result.Lines)
+                {
+                    string raw = (line.Text ?? "").Trim();
+                    string digits = "";
+                    foreach (char c in raw)
+                    {
+                        if (c >= (char)48 && c <= (char)57) digits += c;
+                        else if (digits.Length > 0) break;
+                    }
+                    if (digits.Length >= 3) return digits;
+                }
+                return "";
+            }
+            catch { return ""; }
+            finally { if (enlarged != null) enlarged.Dispose(); }
+        }
         private void UpdateGameStatusLabel()
         {
             if (!gameStatus.Any)
