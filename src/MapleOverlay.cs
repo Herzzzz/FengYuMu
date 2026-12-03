@@ -23,8 +23,8 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("枫语幕")]
 [assembly: AssemblyProduct("枫语幕")]
-[assembly: AssemblyVersion("4.4.5.0")]
-[assembly: AssemblyFileVersion("4.4.5.0")]
+[assembly: AssemblyVersion("4.4.6.0")]
+[assembly: AssemblyFileVersion("4.4.6.0")]
 
 namespace MapleOverlay
 {
@@ -4719,7 +4719,7 @@ namespace MapleOverlay
         private void BuildTray()
         {
             tray.Icon = Program.AppIcon;
-            tray.Text = "枫语幕 v4.4.5";
+            tray.Text = "枫语幕 v4.4.6";
             tray.Visible = true;
             ContextMenuStrip menu = new ContextMenuStrip();
             ToolStripMenuItem main = new ToolStripMenuItem("打开主界面");
@@ -4768,8 +4768,8 @@ namespace MapleOverlay
                 tray.Visible = false;
                 tray.Icon = Program.AppIcon;
                 tray.Text = GraphicsWindowCapture.LastFrameWidth > 0
-                    ? "枫语幕 v4.4.5 · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
-                    : "枫语幕 v4.4.5（内存待机）";
+                    ? "枫语幕 v4.4.6 · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
+                    : "枫语幕 v4.4.6（内存待机）";
                 tray.Visible = true;
                 Program.LogRuntimeEvent("tray-register-request", "localVisible=" + tray.Visible + " shellPresence=unverified");
             }
@@ -5019,7 +5019,7 @@ namespace MapleOverlay
             ShowCurrentTranslations();
             if (continuousTranslationEnabled)
                 continuousTranslationSuppressedUntilUtc = DateTime.UtcNow.AddSeconds(3);
-            tray.Text = "枫语幕 v4.4.5";
+            tray.Text = "枫语幕 v4.4.6";
         }
 
         private Task ShowTranslationAsync()

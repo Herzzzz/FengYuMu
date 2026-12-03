@@ -259,8 +259,10 @@ if ($stateValue -eq 'Locked') {
         throw ("锁定了一个没有任何 MapleStory 证据的窗口：{0} / {1} / {2}" -f $processName, $className, $title)
     }
     if ($evidence -le 0) { throw '锁定的证据分为 0，说明并非按评分规则选定' }
-    if ([bool](Invoke-Static 'IsFullScreenClient' @($rect))) {
-        throw '锁定的客户端被自己的全屏判定认为是全屏，状态自相矛盾'
+    # Borderless fullscreen is locked like any other client since 4.4.6; the diagnostic
+    # must say so instead of pretending the lock is a normal windowed one.
+    if ([bool](Invoke-Static 'IsFullScreenClient' @($rect)) -and $diag -notmatch '全屏') {
+        throw '全屏客户端已锁定，但状态说明没有标明全屏'
     }
 } else {
     # Not locked: the tracker must not invent capture bounds or a lock object.
@@ -274,5 +276,5 @@ foreach ($token in @('System.Windows.Forms.Timer', 'System.Timers.Timer', '.Star
 }
 
 Write-Output ("窗口锁定层：进程/标题/类名多证据识别可用，遮蔽/最小化/被拥有/过小窗口一律拒绝，" +
-    "全屏客户端拒绝翻译，锁定层不含任何内存访问、注入或定时器；" +
+    "全屏（无边框）客户端可锁定翻译、独占全屏由截图黑屏检测兜底，锁定层不含任何内存访问、注入或定时器；" +
     "当前环境状态={0}（{1}）" -f $stateValue, $diag)

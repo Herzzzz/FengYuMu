@@ -239,16 +239,11 @@ namespace MapleOverlay
                 return;
             }
 
-            if (IsFullScreenClient(chosen.ClientBounds))
-            {
-                bool wasLocked = hadLock;
-                locked = chosen;
-                state = MapleWindowState.FullScreen;
-                diagnostic = "检测到全屏 MapleStory，请切换为窗口模式后重试";
-                hadLock = false;
-                if (wasLocked) OnRebound(MapleRebindReason.FullScreenChanged);
-                return;
-            }
+            // Borderless fullscreen is still an ordinary window that covers its monitor, so
+            // Windows Graphics Capture reads it like any other client. Exclusive fullscreen
+            // captures as a black frame; the capture path flags that instead of refusing the
+            // whole mode, so 2560x1440 full-screen players still get translation.
+            bool fullScreen = IsFullScreenClient(chosen.ClientBounds);
 
             MapleRebindReason reason = MapleRebindReason.None;
             if (!hadLock) reason = MapleRebindReason.FirstLock;
@@ -273,6 +268,9 @@ namespace MapleOverlay
             hadLock = true;
             diagnostic = chosen.CaptureAllowed ? "已锁定 MapleStory，按 F8 翻译" :
                 "游戏被其他窗口遮挡或不在前台，已暂停截图";
+            if (fullScreen)
+                diagnostic = chosen.CaptureAllowed ? "已锁定全屏 MapleStory，按 F8 翻译" :
+                    "全屏 MapleStory 不在前台，已暂停截图";
 
             if (reason != MapleRebindReason.None) OnRebound(reason);
         }
@@ -449,8 +447,7 @@ namespace MapleOverlay
             lock (gate)
             {
                 bounds = Rectangle.Empty;
-                fullScreen = state == MapleWindowState.FullScreen;
-                if (state == MapleWindowState.FullScreen) return false;
+                fullScreen = false;
                 if (state != MapleWindowState.Locked || locked == null)
                 {
                     return false;
@@ -464,10 +461,14 @@ namespace MapleOverlay
                 {
                     Rectangle current = new Rectangle(origin.X, origin.Y,
                         client.Right - client.Left, client.Bottom - client.Top);
-                    if (current.Width >= 160 && current.Height >= 120 && !IsFullScreenClient(current))
+                    // Borderless fullscreen covers its monitor but is still a normal client
+                    // rectangle; capture it like any other size. Exclusive fullscreen yields
+                    // an all-black frame, which CaptureClientBitmapAsync reports by name.
+                    if (current.Width >= 160 && current.Height >= 120)
                     {
                         if (current != locked.ClientBounds) return false;
                         bounds = current;
+                        fullScreen = IsFullScreenClient(current);
                         return true;
                     }
                 }
@@ -528,9 +529,34 @@ namespace MapleOverlay
                 if (GeometryVersion != version || Locked == null ||
                     Locked.Handle != target.Handle || Locked.ProcessId != target.ProcessId || !Locked.CaptureAllowed)
                     throw new OperationCanceledException("截图期间游戏窗口发生变化，已丢弃画面");
+                // Exclusive fullscreen surfaces capture as an all-black bitmap. Say so instead
+                // of OCR-ing a black rectangle and painting nothing.
+                if (IsBlankFrame(bitmap))
+                    throw new InvalidOperationException(
+                        "全屏独占模式无法截图；请把游戏切换为窗口或无边框全屏模式后按 " +
+                        "F8 重试");
                 return new WindowCaptureFrame { Bitmap = bitmap, Bounds = bounds, Version = version };
             }
             catch { bitmap.Dispose(); throw; }
+        }
+
+        // An exclusive-fullscreen surface comes back as a uniform black bitmap. Sampling a
+        // coarse grid keeps the check far below one millisecond even for a 4K frame.
+        private static bool IsBlankFrame(Bitmap bitmap)
+        {
+            if (bitmap == null || bitmap.Width < 8 || bitmap.Height < 8) return false;
+            const int Columns = 24, Rows = 12;
+            for (int y = 0; y < Rows; y++)
+            {
+                int py = (bitmap.Height - 1) * y / (Rows - 1);
+                for (int x = 0; x < Columns; x++)
+                {
+                    int px = (bitmap.Width - 1) * x / (Columns - 1);
+                    Color pixel = bitmap.GetPixel(px, py);
+                    if (pixel.R > 8 || pixel.G > 8 || pixel.B > 8) return false;
+                }
+            }
+            return true;
         }
 
         internal string Describe()
