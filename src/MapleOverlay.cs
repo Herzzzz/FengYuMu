@@ -23,8 +23,8 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("枫语幕")]
 [assembly: AssemblyProduct("枫语幕")]
-[assembly: AssemblyVersion("5.0.0.2")]
-[assembly: AssemblyFileVersion("5.0.0.2")]
+[assembly: AssemblyVersion("5.0.0.3")]
+[assembly: AssemblyFileVersion("5.0.0.3")]
 
 namespace MapleOverlay
 {
@@ -4730,7 +4730,7 @@ namespace MapleOverlay
         private void BuildTray()
         {
             tray.Icon = Program.AppIcon;
-            tray.Text = "枫语幕 v5.0 beta 2";
+            tray.Text = "枫语幕 v5.0 beta 3";
             tray.Visible = true;
             ContextMenuStrip menu = new ContextMenuStrip();
             ToolStripMenuItem main = new ToolStripMenuItem("打开主界面");
@@ -4779,8 +4779,8 @@ namespace MapleOverlay
                 tray.Visible = false;
                 tray.Icon = Program.AppIcon;
                 tray.Text = GraphicsWindowCapture.LastFrameWidth > 0
-                    ? "枫语幕 v5.0 beta 2 · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
-                    : "枫语幕 v5.0 beta 2（内存待机）";
+                    ? "枫语幕 v5.0 beta 3 · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
+                    : "枫语幕 v5.0 beta 3（内存待机）";
                 tray.Visible = true;
                 Program.LogRuntimeEvent("tray-register-request", "localVisible=" + tray.Visible + " shellPresence=unverified");
             }
@@ -5030,7 +5030,7 @@ namespace MapleOverlay
             ShowCurrentTranslations();
             if (continuousTranslationEnabled)
                 continuousTranslationSuppressedUntilUtc = DateTime.UtcNow.AddSeconds(3);
-            tray.Text = "枫语幕 v5.0 beta 2";
+            tray.Text = "枫语幕 v5.0 beta 3";
         }
 
         private Task ShowTranslationAsync()
@@ -11633,7 +11633,7 @@ private Rectangle FindCursorPanelCrop(
             {
                 gameStatusLabel = new Label();
                 gameStatusLabel.AutoSize = false;
-                gameStatusLabel.Size = new System.Drawing.Size(340, 30);
+                gameStatusLabel.Size = new System.Drawing.Size(430, 30);
                 gameStatusLabel.BackColor = Color.FromArgb(175, 14, 18, 26);
                 gameStatusLabel.ForeColor = Color.White;
                 gameStatusLabel.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
@@ -11641,9 +11641,16 @@ private Rectangle FindCursorPanelCrop(
                 gameStatusLabel.Visible = false;
                 Controls.Add(gameStatusLabel);
             }
-            gameStatusLabel.Text = "HP " + StatusPercent(gameStatus.HpValid, gameStatus.HpFill) +
+            string text = "HP " + StatusPercent(gameStatus.HpValid, gameStatus.HpFill) +
                 "   MP " + StatusPercent(gameStatus.MpValid, gameStatus.MpFill) +
                 "   EXP " + StatusPercent(gameStatus.ExpValid, gameStatus.ExpFill);
+            // Bag / mesos / buff only appear once they have actually been read: the bag is
+            // located every tick, mesos needs OCR and is throttled, buff is a coverage ratio.
+            if (gameInventoryOpen) text += "   背包:开";
+            if (!String.IsNullOrEmpty(gameMesos)) text += "   金币:" + gameMesos;
+            if (gameBuffPresence > 0.02f)
+                text += "   BUFF:" + (gameBuffPresence * 100f).ToString("0", CultureInfo.InvariantCulture) + "%";
+            gameStatusLabel.Text = text;
             gameStatusLabel.Location = new System.Drawing.Point(
                 Math.Max(0, ClientSize.Width - gameStatusLabel.Width - 12),
                 Math.Max(0, ClientSize.Height - gameStatusLabel.Height - 12));
