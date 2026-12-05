@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -102,8 +102,8 @@ namespace MapleOverlay
             internal IWebProxy Proxy;
         }
 
-        private const string LatestReleaseUrl =
-            "https://api.github.com/repos/Herzzzz/FengYuMu/releases/latest";
+        internal const string RunningTag = "v5.0.0.27";
+        private const string ReleaseTagsUrl = "https://api.github.com/repos/Herzzzz/FengYuMu/releases/tags/";
         private const string LatestReleasePage =
             "https://github.com/Herzzzz/FengYuMu/releases/latest";
         // A bad, stale, or unavailable mirror never blocks the GitHub fallback.
@@ -118,7 +118,8 @@ namespace MapleOverlay
 
         // Optional for compatibility with older three-file release packages.
         private static readonly string[] OptionalPackageFiles = new string[] {
-            "基础补充词库.tsv", "任务正文.tsv"
+            "基础补充词库.tsv", "任务正文.tsv",
+            "任务链编号.tsv", "任务链.json", "任务等级.json"
         };
 
         private static bool IsPackageFile(string name)
@@ -127,48 +128,26 @@ namespace MapleOverlay
                 Array.IndexOf(OptionalPackageFiles, name) >= 0;
         }
 
-        internal static Task<PreparedApplicationUpdate> PrepareLatestAsync(string installDirectory)
+        internal static Task<PreparedApplicationUpdate> PrepareLatestAsync(string installDirectory,string selectedTag=null)
         {
-            return Task.Factory.StartNew(delegate {
-                return PrepareLatest(installDirectory);
+            return Task.Run(delegate
+            {
+                string tag=String.IsNullOrEmpty(selectedTag) ? FindLatestTag() : selectedTag;
+                if(!Regex.IsMatch(tag??"", @"(?i)^v?\d+(?:\.\d+){1,3}(?:-[a-z0-9.-]+)?$"))
+                    throw new InvalidDataException("未找到可用版本，请重新检查更新");
+                if(CompareTags(tag,RunningTag)<0) throw new InvalidDataException("已拒绝降级");
+                return PrepareLatestCore(installDirectory,true,tag);
             });
         }
 
-        private static PreparedApplicationUpdate PrepareLatest(string installDirectory)
+        private static PreparedApplicationUpdate PrepareLatestCore(string installDirectory,bool allowMirror,string selectedTag)
         {
-            return PrepareLatestCore(installDirectory, true);
-        }
-
-        private static PreparedApplicationUpdate PrepareLatestCore(string installDirectory, bool allowMirror)
-        {
-            string install = Path.GetFullPath(installDirectory);
-            string updateRoot = Path.Combine(install, "更新临时");
+            string install=Path.GetFullPath(installDirectory);
+            string updateRoot=Path.Combine(install,"更新临时");
             Directory.CreateDirectory(updateRoot);
-            string tag = "", zipUrl = "", shaUrl = "", releaseDigest = "";
-            string fixedSha256 = "";
-            MirrorReleaseManifest mirror = allowMirror ? TryLoadDomesticMirrorManifest() : null;
-            if (mirror != null)
-            {
-                // GitHub's latest tag is authoritative. Only an identical mirror release
-                // may stand in for it; a reachable but stale mirror must not pin upgrades.
-                try
-                {
-                    string officialTag = ResolveLatestTag();
-                    if (!String.Equals(mirror.Tag, officialTag, StringComparison.OrdinalIgnoreCase)) mirror = null;
-                }
-                catch
-                {
-                    // A reachable, verified mirror remains usable when GitHub is blocked.
-                    // It must still meet the local no-downgrade policy; latest is unknown.
-                    try
-                    {
-                        if (ParseReleaseVersion(mirror.Tag).CompareTo(typeof(ApplicationUpdater).Assembly.GetName().Version) < 0)
-                            mirror = null;
-                        else Program.LogRuntimeEvent("update-official-unavailable", "using=verified-mirror latest=unknown");
-                    }
-                    catch { mirror = null; }
-                }
-            }
+            string tag="",zipUrl="",shaUrl="",releaseDigest="",fixedSha256="";
+            MirrorReleaseManifest mirror=allowMirror ? TryLoadDomesticMirrorManifest() : null;
+            if(mirror!=null && !String.Equals(selectedTag,mirror.Tag,StringComparison.OrdinalIgnoreCase)) mirror=null;
             if (mirror != null)
             {
                 tag = mirror.Tag;
@@ -180,7 +159,7 @@ namespace MapleOverlay
             {
                 try
                 {
-                    string json = DownloadText(LatestReleaseUrl);
+                    string json = DownloadText(ReleaseTagsUrl + Uri.EscapeDataString(selectedTag));
                     Dictionary<string, object> release =
                         new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
                     tag = ReadString(release, "tag_name");
@@ -216,11 +195,11 @@ namespace MapleOverlay
             if (tag.Length == 0 || zipUrl.Length == 0 ||
                 (shaUrl.Length == 0 && fixedSha256.Length == 0))
             {
-                tag = ResolveLatestTag();
+                tag = selectedTag;
                 string redirectedVersion = tag.StartsWith("v", StringComparison.OrdinalIgnoreCase)
                     ? tag.Substring(1) : tag;
                 string redirectedZip = "FengYuMu_v" + redirectedVersion + ".zip";
-                string baseUrl = "https://github.com/Herzzzz/FengYuMu/releases/latest/download/";
+                string baseUrl = "https://github.com/Herzzzz/FengYuMu/releases/download/" + Uri.EscapeDataString(tag) + "/";
                 zipUrl = baseUrl + redirectedZip;
                 shaUrl = zipUrl + ".sha256";
                 releaseDigest = "";
@@ -230,10 +209,8 @@ namespace MapleOverlay
                 throw new InvalidDataException("发布页版本号格式无效");
             string versionPart = tag.StartsWith("v", StringComparison.OrdinalIgnoreCase)
                 ? tag.Substring(1) : tag;
-            Version incoming = ParseReleaseVersion(tag);
-            Version running = typeof(ApplicationUpdater).Assembly.GetName().Version;
-            if (incoming.CompareTo(running) < 0)
-                throw new InvalidDataException("最新发布的数值版本低于当前程序，已拒绝降级；测试版不自动退回旧稳定版");
+            if(!String.Equals(tag,selectedTag,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("下载版本与选中的版本不一致");
             string expectedZipName = "FengYuMu_v" + versionPart + ".zip";
 
             string stage = Path.Combine(updateRoot, "v" + versionPart + "-" +
@@ -264,7 +241,7 @@ namespace MapleOverlay
             {
                 if (mirror == null) throw;
                 Program.LogRuntimeEvent("update-mirror-fallback", "phase=download-hash-extract");
-                return PrepareLatestCore(installDirectory, false);
+                return PrepareLatestCore(installDirectory, false, selectedTag);
             }
             Dictionary<string, string> hashes = new Dictionary<string, string>(
                 StringComparer.OrdinalIgnoreCase);
@@ -451,6 +428,40 @@ namespace MapleOverlay
             Version version;
             if (!Version.TryParse(value, out version)) throw new InvalidDataException("版本号无效");
             return new Version(version.Major, version.Minor, Math.Max(0, version.Build), Math.Max(0, version.Revision));
+        }
+
+        // Lightweight startup probe: resolves the newest tag without downloading the ZIP.
+        // The full PrepareLatestAsync stays behind the button so startup never blocks on
+        // a 1.6 MB transfer. Empty string means "could not determine".
+        internal static int CompareTags(string first,string second)
+        {
+            int numeric=ParseReleaseVersion(first).CompareTo(ParseReleaseVersion(second));
+            if(numeric!=0) return numeric;
+            string[] a=first.Split(new char[]{'-'},2), b=second.Split(new char[]{'-'},2);
+            if(a.Length!=b.Length) return a.Length==1 ? 1 : -1;
+            if(a.Length==1) return 0;
+            Match left=Regex.Match(a[1],@"^beta[.-]?(\d*)$",RegexOptions.IgnoreCase);
+            Match right=Regex.Match(b[1],@"^beta[.-]?(\d*)$",RegexOptions.IgnoreCase);
+            if(left.Success && right.Success)
+            {
+                int x,y; Int32.TryParse(left.Groups[1].Value,out x); Int32.TryParse(right.Groups[1].Value,out y);
+                return Math.Max(1,x).CompareTo(Math.Max(1,y));
+            }
+            return String.Compare(a[1],b[1],StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static Task<string> CheckLatestTagAsync() { return Task.Run((Func<string>)FindLatestTag); }
+        private static string FindLatestTag()
+        {
+            string best="";
+            try { best=ResolveLatestTag(); } catch { }
+            try
+            {
+                MirrorReleaseManifest mirror=TryLoadDomesticMirrorManifest();
+                if(mirror!=null && (best.Length==0 || CompareTags(mirror.Tag,best)>0)) best=mirror.Tag;
+            }
+            catch { }
+            return best;
         }
 
         private static void WaitForOldProcess(int processId)

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -44,6 +44,7 @@ namespace MapleOverlay
                 captureBounds = gameBounds = screen;
                 long captureMs;
                 string recognized = "";
+                OcrResult benchmarkResult = null;
                 using (Bitmap bitmap = new Bitmap(screen.Width, screen.Height, PixelFormat.Format32bppArgb))
                 {
                     using (Graphics graphics = Graphics.FromImage(bitmap))
@@ -69,13 +70,57 @@ namespace MapleOverlay
                     captureMs = clock.ElapsedMilliseconds;
                     if (!automatic && !Program.Benchmark) ShowWindowScanIndicator();
                     float scale; List<OverlayLabel> next;
-                    using (Bitmap prepared = PrepareForOcr(bitmap, out scale, false, screen.Width >= 1900 ? 1800.0f : 1700.0f))
+                    using (Bitmap prepared = PrepareForOcr(bitmap, out scale, false, screen.Width >= 1900 ? 2400.0f : 1700.0f))
                     {
                         OcrResult result = await RecognizeAsync(prepared, cancellation.Token);
                         if (RecognitionWasCancelled(automatic, requestId, generation)) return;
-                        recognized = result.Text;
-                        Program.LogRuntimeEvent("ocr-stage", "generation=" + generation + " stage=whole-client lines=" + result.Lines.Count + " chars=" + (result.Text ?? "").Length);
-                        next = BuildLabels(result, scale, prepared, LabelBuildScope.Discovery);
+                        // Players run very different UI sizes: a 1280x720 window with the
+                        // large UI setting prints the same rows that a 1920 window prints
+                        // at twice the height. Judging by the frame width alone therefore
+                        // mis-scales one of them. When the first pass reports unusually
+                        // small glyphs, read the frame once more at 1.5x and keep the
+                        // richer result; the coordinate scale travels with it.
+                        float medianHeight = MedianWordHeight(result);
+                        if (medianHeight > 0 && medianHeight < 9.0f &&
+                            prepared.Width * 1.5f <= 4200.0f)
+                        {
+                            float secondScale;
+                            using (Bitmap enlarged = PrepareForOcr(bitmap, out secondScale, false,
+                                prepared.Width * 1.5f))
+                            {
+                                OcrResult second = await RecognizeAsync(enlarged, cancellation.Token);
+                                if (RecognitionWasCancelled(automatic, requestId, generation)) return;
+                                if (CharacterCount(second) > CharacterCount(result))
+                                {
+                                    result = second;
+                                    scale = secondScale;
+                                    Program.LogRuntimeEvent("ocr-adaptive-scale",
+                                        "medianHeight=" + medianHeight.ToString("0.0") +
+                                        " scale=" + scale.ToString("0.00"));
+                                }
+                            }
+                        }
+                        using (Bitmap aligned = Math.Abs(scale * bitmap.Width - prepared.Width) > 1 ?
+                            PrepareForOcr(bitmap, out scale, false, Math.Max(bitmap.Width,bitmap.Height)*scale) : null)
+                        {
+                            Bitmap matchingFrame = aligned ?? prepared;
+                            result = await EnrichTooltipOcrAsync(matchingFrame, result, automatic, cancellation.Token);
+                            result = await ImproveEquipmentAsync(bitmap, scale, result, cancellation.Token);
+                            if (RecognitionWasCancelled(automatic, requestId, generation)) return;
+                            recognized = result.Text;
+                            benchmarkResult = result;
+                            Program.LogRuntimeEvent("ocr-stage", "generation=" + generation + " stage=whole-client lines=" + result.Lines.Count + " chars=" + (result.Text ?? "").Length);
+                            next = BuildLabels(result, scale, matchingFrame, LabelBuildScope.Discovery);
+                            // Dictionary misses (NPC dialogue, story panels) fall back to the
+                            // panel AI translator. Manual request only: continuous mode would
+                            // call the provider every few hundred milliseconds.
+                            if (!Program.Benchmark && !automatic)
+                            {
+                                OverlayLabel dialogueAi = await BuildDialogueAiLabelAsync(
+                                    result, matchingFrame, scale, cancellation.Token);
+                                if (dialogueAi != null) next.Add(dialogueAi);
+                            }
+                        }
                     }
                     // The matcher resolves semantic identity; this is the only merge stage.
                     MergeAdjacentLongLabels(next); MergeOverlappingSameTextLabels(next);
@@ -90,7 +135,10 @@ namespace MapleOverlay
                 { labels.Clear(); ClearFusionAssets(); return; }
                 HideWindowScanIndicator();
                 visibleTranslation = labels.Count > 0;
-                if (!Program.Benchmark && visibleTranslation)
+                // Continuous mode rebuilds this frame every cycle, so retiring the overlay
+                // here only produced a blank flash between two passes that show the same
+                // panel. The periodic retirement guard still covers real panel changes.
+                if (!Program.Benchmark && visibleTranslation && !continuousTranslationEnabled)
                 {
                     await RetireChangedSceneAsync(true);
                     if (RecognitionWasCancelled(automatic, requestId, generation)) return;
@@ -99,7 +147,7 @@ namespace MapleOverlay
                 Program.LogRuntimeEvent("overlay-published", "generation=" + generation + " phase=single elapsedMs=" + visibleRequestWatch.ElapsedMilliseconds);
                 Program.LogRuntimeEvent("ocr-complete", "generation=" + generation + " labels=" + labels.Count + " prepared=" + simpleReady.Count + " painted=" + lastPaintedTranslationCount + " elapsedMs=" + clock.ElapsedMilliseconds);
                 SetInteractionStatus("词库候选 " + labels.Count + " 条；确认替换 " + simpleReady.Count + " 条；实际显示 " + lastPaintedTranslationCount + " 条。");
-                tray.Text = "枫语幕 v4.0（显示 " + lastPaintedTranslationCount + " 条，" + clock.ElapsedMilliseconds + "ms）";
+                tray.Text = "枫语幕 v5.0.0.27（显示 " + lastPaintedTranslationCount + " 条，" + clock.ElapsedMilliseconds + "ms）";
                 if (automatic)
                 {
                     continuousTranslationFailures = 0;
@@ -110,7 +158,13 @@ namespace MapleOverlay
                 {
                     benchmarkConvergedMs = clock.ElapsedMilliseconds;
                     benchmarkFirstVisibleMs = 0;
-                    WriteBenchmarkResult(clock, captureMs, 0, 0, 0, 0, 0, 0, "simple-single-pass", "", recognized);
+                    // The benchmark must name the surface that produced these labels.
+                    // Reporting an empty scene made every scene assertion unprovable and
+                    // let a quest-pipeline regression hide behind a blank field.
+                    SceneSnapshot benchmarkScene = benchmarkResult == null ? null :
+                        SceneClassifier.Analyze(benchmarkResult, translations, false);
+                    WriteBenchmarkResult(clock, captureMs, 0, 0, 0, 0, 0, 0, "simple-single-pass",
+                        DescribeBenchmarkScene(benchmarkScene), recognized);
                 }
             }
             catch (OperationCanceledException) { }
@@ -118,7 +172,10 @@ namespace MapleOverlay
             {
                 if (shuttingDown || IsDisposed || Disposing) return;
                 visibleTranslation = false; labels.Clear(); ClearFusionAssets();
-                Program.LogRuntimeEvent("ocr-failed", "generation=" + generation + " type=" + error.GetType().Name);
+                string trace = (error.StackTrace ?? "").Replace('\n', ' ').Replace('\r', ' ');
+                if (trace.Length > 420) trace = trace.Substring(0, 420);
+                Program.LogRuntimeEvent("ocr-failed", "generation=" + generation +
+                    " type=" + error.GetType().Name + " message=" + error.Message + " stack=" + trace);
                 SetInteractionStatus("识别失败：" + error.Message);
                 if (automatic)
                 {
@@ -131,6 +188,21 @@ namespace MapleOverlay
                 if (Object.ReferenceEquals(panelAiCancellation, cancellation)) panelAiCancellation = null;
                 cancellation.Dispose(); HideWindowScanIndicator(); processing = false;
             }
+        }
+
+        // Scene wording for benchmark reports. The order follows specificity: a quest
+        // window also shows an interface frame, so the stronger surface must win.
+        private static string DescribeBenchmarkScene(SceneSnapshot scene)
+        {
+            if (scene == null) return "未识别";
+            if (scene.IsStrong(SceneKind.Quest)) return "任务";
+            if (scene.IsStrong(SceneKind.Skill)) return "技能";
+            if (scene.IsStrong(SceneKind.Item)) return "装备/道具";
+            if (scene.IsStrong(SceneKind.Character)) return "人物属性";
+            if (scene.IsStrong(SceneKind.Shop)) return "商店";
+            if (scene.IsStrong(SceneKind.Inventory)) return "背包";
+            if (scene.IsStrong(SceneKind.Interface)) return "普通界面";
+            return "普通界面";
         }
     }
 }

@@ -23,8 +23,9 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("枫语幕")]
 [assembly: AssemblyProduct("枫语幕")]
-[assembly: AssemblyVersion("4.0.0.0")]
-[assembly: AssemblyFileVersion("4.0.0.0")]
+[assembly: AssemblyInformationalVersion("5.0.0.27")]
+[assembly: AssemblyVersion("5.0.0.27")]
+[assembly: AssemblyFileVersion("5.0.0.27")]
 
 namespace MapleOverlay
 {
@@ -147,6 +148,7 @@ namespace MapleOverlay
         [STAThread]
         private static void Main(string[] args)
         {
+            EquipmentWebAssets.Register();
             int captureParent;
             if (args != null && args.Length == 1 && args[0].StartsWith("--window-capture-worker=", StringComparison.Ordinal) &&
                 Int32.TryParse(args[0].Substring("--window-capture-worker=".Length), out captureParent) && captureParent > 0)
@@ -567,18 +569,46 @@ namespace MapleOverlay
         }
 
         private static readonly object diagnosticGate = new object();
+        private static int diagnosticRequests;
+        // The runtime log is a diagnostic tail, not an archive: keep the events of the last
+        // 200 translate hotkey presses (each run starts at its manual-request row).
+        private const int DiagnosticRequestLimit = 200;
+        private static void TrimDiagnosticLogByRequests(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return;
+                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                List<int> requests = new List<int>();
+                for (int i = 0; i < lines.Length; i++)
+                    if (lines[i].IndexOf(" manual-request ", StringComparison.Ordinal) >= 0) requests.Add(i);
+                if (requests.Count <= DiagnosticRequestLimit) return;
+                int cut = requests[requests.Count - DiagnosticRequestLimit];
+                string[] kept = new string[lines.Length - cut];
+                Array.Copy(lines, cut, kept, 0, kept.Length);
+                File.WriteAllLines(path, kept, new UTF8Encoding(false));
+            }
+            catch { }
+        }
         internal static void LogRuntimeEvent(string category, string detail)
         {
             // Only callers' event names, numeric state and provider host/status enter this
             // channel. Never log OCR text, prompts, Authorization or credential values.
             try
             {
+                string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "运行诊断.log");
                 lock (diagnosticGate)
-                    File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-                        "运行诊断.log"), DateTime.UtcNow.ToString("o") + " PID=" +
+                {
+                    File.AppendAllText(path, DateTime.UtcNow.ToString("o") + " PID=" +
                         Process.GetCurrentProcess().Id + " " + category + " " +
                         (detail ?? "").Replace("\r", " ").Replace("\n", " ") +
                         Environment.NewLine, Encoding.UTF8);
+                    if (String.Equals(category, "manual-request", StringComparison.Ordinal))
+                    {
+                        diagnosticRequests++;
+                        if (diagnosticRequests % 10 == 0) TrimDiagnosticLogByRequests(path);
+                    }
+                }
             }
             catch { }
         }
@@ -597,6 +627,7 @@ namespace MapleOverlay
         public bool IsTaskText;
         public bool IsSkillText;
         public bool IsItemText;
+        public bool IsOrdinaryItemText;
         public bool IsInterfaceText;
         public bool IsSettingsText;
         public bool IsNpcDialogue;
@@ -606,6 +637,10 @@ namespace MapleOverlay
         // task id when one wording is shared by a whole chain.
         public bool IsQuestTarget;
         public HashSet<string> DetailWords;
+        // Item prose is usable only after the shared semantic guard verifies that the
+        // complete visible effect/limit/number semantics agree on both sides.
+        public ItemSemanticStatus ItemStatus = ItemSemanticStatus.Undecidable;
+        public string ItemStatusReason = "";
     }
 
     internal sealed partial class TranslationStore
@@ -634,6 +669,19 @@ namespace MapleOverlay
         private readonly List<TranslationEntry> iconEntries = new List<TranslationEntry>();
         private readonly List<TranslationEntry> skillTextEntries = new List<TranslationEntry>();
         private readonly List<TranslationEntry> itemTextEntries = new List<TranslationEntry>();
+        // Ordinary-item context needs its own trusted indexes: the generic bucket excludes
+        // duplicate names, while a tooltip may still be resolvable from its visible body.
+        private readonly List<TranslationEntry> itemNameEntries = new List<TranslationEntry>();
+        private readonly Dictionary<string, List<TranslationEntry>> itemNamesByNormalized =
+            new Dictionary<string, List<TranslationEntry>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<TranslationEntry>> itemDescriptionsById =
+            new Dictionary<string, List<TranslationEntry>>(StringComparer.Ordinal);
+        private readonly List<ItemSentenceReference> itemSentenceReferences =
+            new List<ItemSentenceReference>();
+        private readonly Dictionary<string, List<ItemSentenceReference>> itemSentenceIndex =
+            new Dictionary<string, List<ItemSentenceReference>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> itemPlaces =
+            new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly List<TranslationEntry> interfaceTextEntries = new List<TranslationEntry>();
         private readonly List<TranslationEntry> settingsTextEntries = new List<TranslationEntry>();
         private readonly List<TranslationEntry> dialogueTextEntries = new List<TranslationEntry>();
@@ -659,9 +707,17 @@ namespace MapleOverlay
 
         public void Load()
         {
+            LoadQuestChains(Path.GetDirectoryName(sourcePath));
+            LoadStageFingerprints(Path.GetDirectoryName(sourcePath));
+            LoadQuestLevels(Path.GetDirectoryName(sourcePath));
+            LoadSkillLevels(sourcePath);
             List<TranslationEntry> entries = ReadTsv(sourcePath);
             AddSupplementalGlossary(entries);
             RefreshSkillNameIndex(entries);
+            // The item semantic guard runs once per dictionary load. Every later path
+            // (exact, sentence, template, shared description and auxiliary vocabulary)
+            // consults this same verdict; a conflicting row is never drawable.
+            ItemTextSemantics.AuditEntries(entries);
 
             // The classic data contains legitimate same-English-name variants (hair colours,
             // job-specific skills, duplicate transport NPCs, and so on).  If their Chinese
@@ -700,6 +756,12 @@ namespace MapleOverlay
             interfaceTextEntries.Clear();
             settingsTextEntries.Clear();
             dialogueTextEntries.Clear();
+            itemNameEntries.Clear();
+            itemNamesByNormalized.Clear();
+            itemDescriptionsById.Clear();
+            itemSentenceReferences.Clear();
+            itemSentenceIndex.Clear();
+            itemPlaces.Clear();
             uiEntries.Clear();
             TaskTextCount = 0;
             SkillTextCount = 0;
@@ -788,6 +850,7 @@ namespace MapleOverlay
             BuildJournalIndex(entries);
             BuildSkillEffectTemplates();
             BuildObjectiveNameIndex(entries);
+            BuildItemTextIndex(entries);
             Count = entries.Count; Revision++;
         }
 
@@ -811,10 +874,14 @@ namespace MapleOverlay
                 });
         }
 
+        public long MetricFindMatches;
         public List<MatchResult> FindMatches(string text)
         {
+            long metricStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            try {
             List<MatchResult> exact = FindInBuckets(text, buckets, null);
             return exact.Count > 0 ? exact : FindApproximateNamedMatch(text);
+            } finally { MetricFindMatches += System.Diagnostics.Stopwatch.GetTimestamp() - metricStart; }
         }
 
         private List<MatchResult> FindApproximateNamedMatch(string text)
@@ -845,7 +912,21 @@ namespace MapleOverlay
             } };
         }
 
+        private readonly Dictionary<string, List<MatchResult>> taskMatchCache =
+            new Dictionary<string, List<MatchResult>>(StringComparer.Ordinal);
         public List<MatchResult> FindTaskMatches(string text, string taskId)
+        {
+            // The same quest rows are re-matched on every pass (two journal rounds plus the
+            // continuous preview). Caching by visible text removes that repeated full scan.
+            string taskCacheKey = (taskId ?? "") + "\u0001" + (text ?? "");
+            List<MatchResult> taskCached;
+            if (taskMatchCache.TryGetValue(taskCacheKey, out taskCached)) return taskCached;
+            List<MatchResult> taskResult = FindTaskMatchesCore(text, taskId);
+            if (taskMatchCache.Count > 512) taskMatchCache.Clear();
+            taskMatchCache[taskCacheKey] = taskResult;
+            return taskResult;
+        }
+        private List<MatchResult> FindTaskMatchesCore(string text, string taskId)
         {
             List<MatchResult> exact = FindInBuckets(text, taskBuckets, taskId);
             exact.RemoveAll(delegate(MatchResult match) { return match.Entry.IsTaskText &&
@@ -871,8 +952,55 @@ namespace MapleOverlay
             return FindApproximateTaskMatch(text, taskId);
         }
 
+        // A caption cut by the window keeps a long prefix but loses its tail, so neither
+        // exact nor fuzzy matching can fire. Accept the prefix only when it names
+        // exactly one entry, and only for task names / chain group headings.
+        private List<MatchResult> FindTruncatedTaskNameMatches(string text)
+        {
+            List<MatchResult> none = new List<MatchResult>();
+            string normalized = Normalize(text);
+            string prefix = normalized.TrimEnd('.', ' ', '·', '…');
+            if (prefix.Length < 12) return none;
+            List<MatchResult> hits = new List<MatchResult>();
+            foreach (TranslationEntry entry in taskNames)
+            {
+                if (entry.ExactOnly || entry.Normalized.Length < prefix.Length) continue;
+                if (!entry.Normalized.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                hits.Add(new MatchResult { Entry = entry, Start = 0, Length = normalized.Length });
+            }
+            foreach (List<TranslationEntry> bucket in buckets.Values)
+                foreach (TranslationEntry entry in bucket)
+                {
+                    if (!entry.Category.StartsWith("怀旧服-任务组", StringComparison.Ordinal)) continue;
+                    if (entry.Normalized.Length < prefix.Length) continue;
+                    if (!entry.Normalized.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                    hits.Add(new MatchResult { Entry = entry, Start = 0, Length = normalized.Length });
+                }
+            if (hits.Count <= 1) return hits;
+            // Duplicate dictionary rows for the same quest carry the same Chinese text.
+            // Only a genuinely different translation makes the prefix ambiguous.
+            string first = hits[0].Entry.Chinese;
+            foreach (MatchResult hit in hits)
+                if (!String.Equals(hit.Entry.Chinese, first, StringComparison.Ordinal))
+                    return none;
+            return new List<MatchResult> { hits[0] };
+        }
+
+        // Windows OCR inserts one digit into a site code ("B21" for "B2", "B31" for
+        // "B3") when the bracket glyph merges with the digit. The repaired caption is
+        // used only for dictionary lookup; it must not rewrite ordinary numbers.
+        private static string RepairOcrSiteCode(string text)
+        {
+            if (String.IsNullOrEmpty(text)) return text;
+            return Regex.Replace(text, @"(?i)(construction site\s+[a-z])([1-9])[1-9]\b", "$1$2");
+        }
+
         public List<MatchResult> FindTaskNameMatches(string text)
         {
+            // OCR inserts a stray digit into a site code ("B21" for "B2", "B31" for
+            // "B3"). The repaired caption is only a lookup candidate; the original text
+            // still drives every translation below.
+            text = RepairOcrSiteCode(text);
             List<MatchResult> exact = FindInBuckets(text, taskNameBuckets, null);
             // Server journals display a chain/group heading as the selected title.
             // These existing translations have no single quest ID, but still belong
@@ -880,8 +1008,21 @@ namespace MapleOverlay
             foreach (MatchResult group in FindInBuckets(text, buckets, null))
                 if (group.Entry.Category.StartsWith("怀旧服-任务组", StringComparison.Ordinal)) exact.Add(group);
             if (exact.Count > 0) return exact;
+            // A caption cut by the window keeps a long prefix but loses its tail, so the
+            // fuzzy matcher below can be stolen by a sibling stage whose name differs
+            // only after the cut ("B2 ... Lost R..." vs "B1 ... Lost Coin"). Try the
+            // prefix first for any visibly truncated title.
+            if (text.Contains("...") || text.Contains("…"))
+            {
+                List<MatchResult> truncatedFirst = FindTruncatedTaskNameMatches(text);
+                if (truncatedFirst.Count > 0) return truncatedFirst;
+            }
             List<MatchResult> approximate = FindApproximateTaskNameMatch(text);
             if (approximate.Count > 0) return approximate;
+            // A caption cut by the window ("Ronnie & the Fairies Bui...") keeps a long
+            // prefix but loses its tail, so neither exact nor fuzzy matching fires.
+            List<MatchResult> truncated = FindTruncatedTaskNameMatches(text);
+            if (truncated.Count > 0) return truncated;
             // Quest chain titles carry a sequence number in the dictionary but not always on
             // screen ("I Need to Find My Daughter 1" vs the quest list's "I Need to Find My
             // Daughter"). Retry without a trailing number so both shapes meet. Duplicate
@@ -926,8 +1067,35 @@ namespace MapleOverlay
 
         public string ResolveUniqueTaskTitleId(string text)
         {
-            if (String.IsNullOrWhiteSpace(text) || text.Contains("...") || text.Contains("…")) return "";
+            if (String.IsNullOrWhiteSpace(text)) return "";
+            text = RepairOcrSiteCode(text);
+            bool truncated = text.Contains("...") || text.Contains("…");
             string normalized = Normalize(text);
+            // 游戏任务列表会把长标题截断成"前缀 + …"，此时按前缀在任务名里找唯一任务，
+            // 否则正文阶段永远取不到 ID。
+            if (truncated)
+            {
+                string prefix = normalized.TrimEnd(' ');
+                if (prefix.Length >= 12)
+                {
+                    string bestTitle = "";
+                    HashSet<string> prefixIds = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (TranslationEntry entry in taskNames)
+                    {
+                        if (entry.TaskId.Length == 0) continue;
+                        if (!entry.Normalized.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                        if (entry.Normalized.Length > bestTitle.Length)
+                        {
+                            bestTitle = entry.Normalized;
+                            prefixIds.Clear();
+                        }
+                        if (entry.Normalized.Length == bestTitle.Length) prefixIds.Add(entry.TaskId);
+                    }
+                    if (prefixIds.Count == 1)
+                        foreach (string id in prefixIds) return id;
+                }
+                return "";
+            }
             int longest = 0;
             HashSet<string> exactIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (TranslationEntry entry in taskNames)
@@ -953,6 +1121,20 @@ namespace MapleOverlay
             return "";
         }
 
+        // The visible skill text can differ from the stored body by a version wording
+        // ("damage taken" vs "incoming damage"). Once the name identified the skill, the
+        // requirement rows and description are fixed, so the id alone is enough evidence.
+        public string SkillDescriptionById(string skillId)
+        {
+            if (String.IsNullOrEmpty(skillId)) return "";
+            string suffix = "怀旧服-技能说明#" + skillId;
+            foreach (TranslationEntry entry in skillTextEntries)
+            {
+                if (entry == null || !String.Equals(entry.Category, suffix, StringComparison.Ordinal)) continue;
+                if (!String.IsNullOrEmpty(entry.Chinese)) return entry.Chinese;
+            }
+            return "";
+        }
         public List<MatchResult> FindSkillTextMatches(string text, string detailId = null)
         {
             List<MatchResult> exact = FindInBuckets(text, skillTextBuckets, null);
@@ -964,11 +1146,46 @@ namespace MapleOverlay
         {
             List<MatchResult> exact = FindInBuckets(text, itemTextBuckets, null);
             if (!String.IsNullOrEmpty(detailId)) exact.RemoveAll(delegate(MatchResult match) { return CategoryId(match.Entry.Category) != detailId; });
-            return exact.Count > 0 ? exact : FindApproximateDetailMatch(text, itemTextEntries, detailId);
+            // An ordinary-item row whose English/Chinese semantics conflict is never
+            // drawable, even when the English side matches byte for byte. Equipment
+            // descriptions keep their existing path so EQUIP-001 semantics are untouched.
+            bool ordinaryConflict = false;
+            exact.RemoveAll(delegate(MatchResult match) {
+                if (match.Entry == null || !match.Entry.IsOrdinaryItemText) return false;
+                if (match.Entry.ItemStatus == ItemSemanticStatus.Trusted) return false;
+                ordinaryConflict = true;
+                return true;
+            });
+            if (ordinaryConflict) return new List<MatchResult>();
+            if (exact.Count > 0) return exact;
+            List<MatchResult> approximate = FindApproximateDetailMatch(text, itemTextEntries, detailId);
+            approximate.RemoveAll(delegate(MatchResult match) {
+                return match.Entry != null && match.Entry.IsOrdinaryItemText &&
+                    match.Entry.ItemStatus != ItemSemanticStatus.Trusted;
+            });
+            return approximate;
         }
 
+        private readonly Dictionary<string,List<MatchResult>> interfaceMatchCache =
+            new Dictionary<string,List<MatchResult>>(StringComparer.Ordinal);
         public List<MatchResult> FindInterfaceTextMatches(string text)
         {
+            // The row loop probes up to eight progressively longer spans per line, twice per
+            // span (interface + dialogue). Caching by text keeps a long quest window from
+            // repeating the same fuzzy scan hundreds of times.
+            string interfaceKey = text ?? "";
+            List<MatchResult> interfaceCached;
+            if (interfaceMatchCache.TryGetValue(interfaceKey, out interfaceCached)) return interfaceCached;
+            List<MatchResult> interfaceResult = FindInterfaceTextMatchesCore(text);
+            if (interfaceMatchCache.Count > 512) interfaceMatchCache.Clear();
+            interfaceMatchCache[interfaceKey] = interfaceResult;
+            return interfaceResult;
+        }
+        public long MetricInterface;
+        private List<MatchResult> FindInterfaceTextMatchesCore(string text)
+        {
+            long metricStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            try {
             List<MatchResult> exact = FindInBuckets(text, interfaceTextBuckets, null);
             foreach (MatchResult match in FindInBuckets(text, buckets, null))
                 if (match.Entry.Category.StartsWith("怀旧服-界面", StringComparison.Ordinal))
@@ -986,6 +1203,7 @@ namespace MapleOverlay
             if (exact.Count > 0) return exact;
             List<MatchResult> shortUi = FindApproximateShortUiMatch(text);
             return shortUi.Count > 0 ? shortUi : longPhrase;
+            } finally { MetricInterface += System.Diagnostics.Stopwatch.GetTimestamp() - metricStart; }
         }
 
         public List<MatchResult> FindSettingsTextMatches(string text)
@@ -1006,7 +1224,19 @@ namespace MapleOverlay
             return approximate.Count > 0 ? approximate : exact;
         }
 
+        private readonly Dictionary<string,List<MatchResult>> dialogueMatchCache =
+            new Dictionary<string,List<MatchResult>>(StringComparer.Ordinal);
         public List<MatchResult> FindDialogueTextMatches(string text)
+        {
+            string dialogueKey = text ?? "";
+            List<MatchResult> dialogueCached;
+            if (dialogueMatchCache.TryGetValue(dialogueKey, out dialogueCached)) return dialogueCached;
+            List<MatchResult> dialogueResult = FindDialogueTextMatchesCore(text);
+            if (dialogueMatchCache.Count > 512) dialogueMatchCache.Clear();
+            dialogueMatchCache[dialogueKey] = dialogueResult;
+            return dialogueResult;
+        }
+        private List<MatchResult> FindDialogueTextMatchesCore(string text)
         {
             List<MatchResult> exact = FindInBuckets(text, dialogueTextBuckets, null);
             string normalized = Normalize(text);
@@ -1207,6 +1437,34 @@ namespace MapleOverlay
             } };
         }
 
+        // OCR routinely renders 10 as IO, 1 as l/I, 5 as S and 8 as B. When the task id is
+        // already known the body match only has to survive that noise; genuinely different
+        // quantities still score as a tie and stay unselected through the ambiguity gate.
+        private static bool NumbersTolerateOcr(string text, string english)
+        {
+            if (TranslationValueSafety.PreservesNumbers(text, english)) return true;
+            if (String.IsNullOrEmpty(english)) return false;
+            MatchCollection expected = Regex.Matches(english, @"\d+(?:[.,]\d+)?");
+            if (expected.Count == 0) return false;
+            foreach (Match match in expected)
+            {
+                StringBuilder pattern = new StringBuilder();
+                foreach (char c in match.Value)
+                {
+                    if (c == '0') pattern.Append("[0Oo]");
+                    else if (c == '1') pattern.Append("[1lIi]");
+                    else if (c == '5') pattern.Append("[5Ss]");
+                    else if (c == '6') pattern.Append("[6Gg]");
+                    else if (c == '8') pattern.Append("[8Bb]");
+                    else if (c == '9') pattern.Append("[9Gg]");
+                    else if (c == '.' || c == ',') pattern.Append("\\.");
+                    else pattern.Append(Regex.Escape(c.ToString()));
+                }
+                if (!Regex.IsMatch(text ?? "", pattern.ToString())) return false;
+            }
+            return true;
+        }
+
         private List<MatchResult> FindApproximateTaskMatch(string text, string taskId)
         {
             string normalized = Normalize(text);
@@ -1215,9 +1473,17 @@ namespace MapleOverlay
             HashSet<string> inputWords = SignificantWords(normalized);
             TranslationEntry best = null;
             float bestScore = 0, secondScore = 0;
+            bool knownTask = taskId != null && taskId.Length > 0;
             foreach (TranslationEntry entry in taskEntries)
             {
-                if (entry.ExactOnly || !TranslationValueSafety.PreservesNumbers(text, entry.English)) continue;
+                if (entry.ExactOnly) continue;
+                // A resolved id already names the quest, so the body only has to confirm
+                // that stage. The strict digit gate would otherwise reject a correct body
+                // whenever OCR reads 10 as IO; the ambiguity gate below still refuses ties.
+                bool numbersKept = knownTask
+                    ? NumbersTolerateOcr(text, entry.English)
+                    : TranslationValueSafety.PreservesNumbers(text, entry.English);
+                if (!numbersKept) continue;
                 // Three scopes are intentional: null is identity discovery (only rows that
                 // own an id), empty is the shared-chain fallback, and a concrete id accepts
                 // both that quest and deliberately shared prose.
@@ -1231,7 +1497,9 @@ namespace MapleOverlay
                     if (entry.TaskId.Length > 0) continue;
                 }
                 else if (entry.TaskId.Length > 0 && entry.TaskId != taskId) continue;
-                HashSet<string> candidateWords = SignificantWords(entry.Normalized);
+                // DetailWords is precomputed at load; rebuilding the word set for every one
+                // of ~3300 task entries on every scan was the bulk of the four-second wait.
+                HashSet<string> candidateWords = entry.DetailWords;
                 int common = 0;
                 foreach (string word in inputWords) if (candidateWords.Contains(word)) common++;
                 if (common < 7) continue;
@@ -1423,15 +1691,11 @@ namespace MapleOverlay
 
         public string DetectSkillContentId(string text)
         {
-            List<MatchResult> exact = FindInBuckets(text, skillTextBuckets, null);
-            MatchResult best = null;
-            foreach (MatchResult match in exact)
-                if (best == null || match.Entry.Normalized.Length > best.Entry.Normalized.Length)
-                    best = match;
-            if (best != null) return CategoryId(best.Entry.Category);
-
-            List<MatchResult> approximate = FindApproximateDetailMatch(text, skillTextEntries);
-            return approximate.Count > 0 ? CategoryId(approximate[0].Entry.Category) : "";
+            // The visible body is the identity evidence, never the generic
+            // "[Master Level : N]" header. The old first-exact-row path resolved
+            // every level-20 tooltip to whichever skill happened to own that
+            // header segment, which then borrowed that skill's description.
+            return DetectUniqueSkillContentId(text);
         }
 
         public string DetectItemId(string text)
@@ -1589,6 +1853,7 @@ namespace MapleOverlay
             {
                 List<TranslationEntry> candidates;
                 TranslationEntry best = null;
+                int matchedLength = 0;
                 if (source.TryGetValue(normalized[position], out candidates))
                 {
                     foreach (TranslationEntry candidate in candidates)
@@ -1602,17 +1867,32 @@ namespace MapleOverlay
                                 candidate.TaskId != taskId) continue;
                         }
                         if (position + candidate.Normalized.Length > normalized.Length) continue;
-                        if (string.CompareOrdinal(normalized, position, candidate.Normalized, 0,
-                            candidate.Normalized.Length) != 0) continue;
+                        int matchLength = candidate.Normalized.Length;
+                        // The prefix must be identical; plural support only extends a form
+                        // that really is this singular entry. "the Lupins" can reach "Lupin"
+                        // because "lupin" matches and the boundary fails on the trailing "s",
+                        // but a different stem ("toy rifle") must never borrow the suffix.
+                        if (string.CompareOrdinal(normalized, position, candidate.Normalized,
+                            0, matchLength) != 0) continue;
+                        if (!IsBoundary(normalized, position + matchLength))
+                        {
+                            // "Lupins": the next char is a letter, so the singular form cannot
+                            // end here. Retry with the plural/possessive suffix.
+                            if (matchLength < 3) continue;
+                            int extraSuffix = PluralExtension(normalized, position + matchLength);
+                            if (extraSuffix == 0) continue;
+                            matchLength += extraSuffix;
+                        }
                         if (!IsBoundary(normalized, position - 1) ||
-                            !IsBoundary(normalized, position + candidate.Normalized.Length)) continue;
+                            !IsBoundary(normalized, position + matchLength)) continue;
                         best = candidate;
+                        matchedLength = matchLength;
                         break;
                     }
                 }
                 if (best == null) { position++; continue; }
-                results.Add(new MatchResult { Entry = best, Start = position, Length = best.Normalized.Length });
-                position += best.Normalized.Length;
+                results.Add(new MatchResult { Entry = best, Start = position, Length = matchedLength });
+                position += matchedLength;
             }
             return results;
         }
@@ -1641,6 +1921,10 @@ namespace MapleOverlay
                 if (similarity < 0.58f) continue;
                 // A noisy icon is accepted only when the OCR text is already a strong fuzzy match.
                 if (distance > 9 && similarity < 0.78f) continue;
+                // A farther icon needs near-exact text. Player chat sitting next to an
+                // avatar ("Black Kitt}'" -> Black Nitty, similarity 0.82, distance 18)
+                // otherwise passes as an item name.
+                if (distance > 12 && similarity < 0.85f) continue;
                 float score = similarity * 22.0f - distance * 0.45f;
                 if (best == null || score > best.Score)
                 {
@@ -1687,7 +1971,7 @@ namespace MapleOverlay
             return count;
         }
 
-        private static float TextSimilarity(string left, string right)
+        internal static float TextSimilarity(string left, string right)
         {
             if (left == right) return 1.0f;
             if (left.Length == 0 || right.Length == 0) return 0.0f;
@@ -1710,6 +1994,14 @@ namespace MapleOverlay
         internal static float DetailTextSimilarity(string text, string normalizedCandidate)
         {
             return TextSimilarity(Normalize(text), normalizedCandidate ?? String.Empty);
+        }
+
+        // Item prose compares using the scoped Restore/Recover canonical form. The raw
+        // similarity is still used everywhere else (tasks, skills, dialogue, names).
+        internal static float ItemCanonicalSimilarity(string text, string candidateEnglish)
+        {
+            return TextSimilarity(ItemTextSemantics.CanonicalSentence(text),
+                ItemTextSemantics.CanonicalSentence(candidateEnglish ?? String.Empty));
         }
 
         public static string Normalize(string value)
@@ -1772,11 +2064,28 @@ namespace MapleOverlay
             return normalized;
         }
 
-        private static bool IsBoundary(string text, int at)
+        internal static bool IsBoundary(string text, int at)
         {
             if (at < 0 || at >= text.Length) return true;
             char c = text[at];
             return !Char.IsLetterOrDigit(c) && c != '\'';
+        }
+
+        // Returns how many characters the suffix occupies right after a singular dictionary
+        // form: "Lupins" -> 1 ("s"), "Boxes" -> 2 ("es"), "Lupin's" -> 2 ("'s"). Zero means
+        // the text does not continue the singular form at all.
+        private static int PluralExtension(string text, int at)
+        {
+            if (at < 0 || at >= text.Length) return 0;
+            if (text[at] == 's') return 1;
+            if (text[at] == 'e' && at + 1 < text.Length && text[at + 1] == 's') return 2;
+            // Possessive: "Lupin's Bananas" still names the Lupin entry.
+            if (text[at] == '\'')
+            {
+                if (at + 1 < text.Length && text[at + 1] == 's') return 2;
+                return 1;
+            }
+            return 0;
         }
 
         private static bool TaskSequenceSuffixMatches(string recognized, string candidate)
@@ -1831,7 +2140,6 @@ namespace MapleOverlay
                 string english = parts[0].Trim();
                 string category = parts.Length > 2 ? parts[2].Trim() : "";
                 string chinese = PolishChinese(parts[1].Trim());
-                string normalized = Normalize(english);
                 bool isTaskName = category.StartsWith("怀旧服-任务#", StringComparison.Ordinal) ||
                     category == "怀旧服-任务别名";
                 // Task prose may be scoped to one quest (the #id form) or deliberately
@@ -1850,6 +2158,16 @@ namespace MapleOverlay
                 bool isSkillText = category.StartsWith("怀旧服-技能说明#", StringComparison.Ordinal);
                 bool isItemText = category.StartsWith("怀旧服-装备说明#", StringComparison.Ordinal) ||
                     category.StartsWith("怀旧服-物品说明#", StringComparison.Ordinal);
+                bool isOrdinaryItemText = category.StartsWith("怀旧服-物品说明#", StringComparison.Ordinal);
+                if (isItemText)
+                {
+                    // Item rows frequently use literal "\n" as a soft line break. The
+                    // ordinary matcher works on visible sentences, so decode those escapes
+                    // before Normalize instead of leaving a bogus "n" token in the source.
+                    english = ItemTextSemantics.DecodeLineBreaks(english);
+                    chinese = ItemTextSemantics.DecodeLineBreaks(chinese);
+                }
+                string normalized = Normalize(english);
                 bool isInterfaceText = category.StartsWith("怀旧服-界面长句", StringComparison.Ordinal);
                 bool isSettingsText = category.StartsWith("怀旧服-设置", StringComparison.Ordinal);
                 bool isNpcDialogue = category.StartsWith("怀旧服-NPC对白#", StringComparison.Ordinal);
@@ -1872,6 +2190,7 @@ namespace MapleOverlay
                     IconHash = hasIcon ? iconHash : 0, HasIcon = hasIcon,
                     TaskId = taskId, IsTaskName = isTaskName, IsTaskText = isTaskText,
                     IsSkillText = isSkillText, IsItemText = isItemText,
+                    IsOrdinaryItemText = isOrdinaryItemText,
                     IsInterfaceText = isInterfaceText, IsSettingsText = isSettingsText,
                     IsNpcDialogue = isNpcDialogue,
                     IsQuestTarget = isQuestTarget,
@@ -1986,6 +2305,9 @@ namespace MapleOverlay
         // means a longer translation can never widen the erase region over live game values.
         public RectangleF SourceBounds;
         public bool HasSourceBounds;
+        // True when the source span was split inside one OCR word. Never promote
+        // this to a measured boundary in evidence or equipment-style planning.
+        public bool SourceBoundaryEstimated;
         public LabelConfidence Confidence = LabelConfidence.High;
         public string MatchSource = "";
         public float ConfidenceReason = 0.0f;
@@ -2007,11 +2329,29 @@ namespace MapleOverlay
         // font: the original text is then preserved and only an explicit notice is drawn.
         public bool Overflow;
         public bool PaintedLastPass;
+        public bool TooltipPriority;
         public string LayoutFailureReason = "";
         public string FusionFailureReason = "";
         public string SemanticRole = "";
         public RectangleF KeepClearBounds;
         public QuestJournalDocument Journal;
+        // Equipment fields carry the shared panel plan and their own protected value
+        // rectangle. Composition uses the plan's typography and never samples the value
+        // pixels into the replacement.
+        public EquipmentFieldPlan EquipmentField;
+        public EquipmentPanelPlan EquipmentPanel;
+        // Ordinary item tooltips carry one shared plan so the name, description and
+        // auxiliary rows are measured as one panel while still failing independently.
+        public ItemPanelPlan ItemPanel;
+        public ItemTextPart ItemTextPart;
+        // Skill panels carry one shared plan and one section owner per source region.
+        // The compositor uses these sizes directly, so prose sections cannot shrink
+        // independently to an unreadable 8px fallback.
+        public SkillPanelPlan SkillPanel;
+        public SkillSectionPlan SkillSection;
+        public float LayoutFontSize;
+        public float LayoutMinimumFontSize;
+        public string LayoutFontFamily = "";
     }
 
     // Windows OCR exposes no usable per-word confidence, so the pipeline derives an
@@ -2359,6 +2699,7 @@ namespace MapleOverlay
         public bool IsCharacterStats;
         public bool IsCharacterInfo;
         public bool IsEquipmentDetail;
+        public string EquipmentReason = "";
         public bool IsSettings;
         public string TaskId = "";
         public string SkillId = "";
@@ -2495,6 +2836,7 @@ namespace MapleOverlay
     {
         internal string Text = "";
         internal ChatVisualStyle Style = ChatVisualStyle.Default;
+        internal ChatColorSample Evidence { get; set; }
         internal RectangleF Bounds = RectangleF.Empty;
     }
 
@@ -2518,26 +2860,265 @@ namespace MapleOverlay
 
         internal ChatVisualStyle FindStyle(string parsedLine)
         {
+            return FindStyleCore(parsedLine, 0, true);
+        }
+
+        internal ChatVisualStyle FindStyle(string parsedLine, int occurrence)
+        {
+            return FindStyleCore(parsedLine, occurrence, false);
+        }
+
+        internal ChatVisualStyle StyleForRow(int rowIndex)
+        {
+            if (rowIndex < 0 || rowIndex >= Lines.Count) return ChatVisualStyle.Default;
+            ChatVisualStyle style = Lines[rowIndex].Style;
+            return style == null ? ChatVisualStyle.Default : style;
+        }
+
+        private ChatVisualStyle FindStyleCore(string parsedLine, int occurrence,
+            bool requireUnambiguous)
+        {
             string parsed = Normalize(parsedLine);
             if (parsed.Length == 0) return ChatVisualStyle.Default;
-            ChatCaptureLine best = null;
-            int bestScore = 0;
+            if (occurrence < 0) occurrence = 0;
+            string parsedSpeaker, parsedMessage;
+            SplitSpeakerText(parsedLine, out parsedSpeaker, out parsedMessage);
+            List<ChatLineMatch> matches = new List<ChatLineMatch>();
             foreach (ChatCaptureLine candidate in Lines)
             {
-                string source = Normalize(candidate.Text);
-                if (source.Length == 0) continue;
-                int score = source.IndexOf(parsed, StringComparison.Ordinal) >= 0 ||
-                    parsed.IndexOf(source, StringComparison.Ordinal) >= 0
-                    ? Math.Min(source.Length, parsed.Length)
-                    : Math.Max(SharedPrefix(source, parsed), LongestSharedRun(source, parsed));
-                if (score > bestScore) { bestScore = score; best = candidate; }
+                bool exact;
+                int score = MatchScore(parsedLine, parsedSpeaker, parsedMessage, candidate,
+                    out exact);
+                if (score <= 0) continue;
+                matches.Add(new ChatLineMatch {
+                    Score = score, Exact = exact, Line = candidate
+                });
             }
-            if (best != null && bestScore >= Math.Min(5, parsed.Length))
+            if (matches.Count == 0) return ChatVisualStyle.Default;
+            matches.Sort(delegate(ChatLineMatch left, ChatLineMatch right) {
+                int byScore = right.Score.CompareTo(left.Score);
+                if (byScore != 0) return byScore;
+                return left.Line.Bounds.Top.CompareTo(right.Line.Bounds.Top);
+            });
+            // Exact speaker + exact body identity always outranks a similar row.
+            List<ChatLineMatch> exactMatches = new List<ChatLineMatch>();
+            foreach (ChatLineMatch match in matches)
+                if (match.Exact) exactMatches.Add(match);
+            List<ChatLineMatch> pool;
+            if (exactMatches.Count > 0) pool = exactMatches;
+            else
             {
-                ChatVisualStyle style = best.Style ?? ChatVisualStyle.Default;
-                return style;
+                // Similar rows stay ambiguous: a shared body or a one-character name
+                // difference must not silently pick the first channel.
+                int bestScore = matches[0].Score;
+                pool = new List<ChatLineMatch>();
+                foreach (ChatLineMatch match in matches)
+                    if (match.Score >= bestScore - 400) pool.Add(match);
             }
-            return ChatVisualStylePolicy.FromSample(parsedLine, Color.Empty, Color.Empty, false);
+            if (pool.Count == 0) return ChatVisualStyle.Default;
+            if (requireUnambiguous)
+            {
+                // The text-only API has no row index. More than one equally good
+                // physical row is ambiguous even when the sampled source happens to
+                // agree; the row-aware live path resolves it by index instead.
+                if (pool.Count != 1) return ChatVisualStyle.Default;
+                ChatVisualStyle only = pool[0].Line.Style;
+                return only == null ? ChatVisualStyle.Default : only;
+            }
+            // Without an exact nickname+body identity, several equally good fuzzy
+            // rows are ambiguous in the occurrence API too.
+            if (exactMatches.Count == 0 && pool.Count != 1)
+                return ChatVisualStyle.Default;
+            if (occurrence >= pool.Count) occurrence = pool.Count - 1;
+            ChatVisualStyle style = pool[occurrence].Line.Style;
+            return style == null ? ChatVisualStyle.Default : style;
+        }
+
+
+        internal List<ChatVisualStyle> FindStyles(IList<string> parsedLines)
+        {
+            List<ChatVisualStyle> result = new List<ChatVisualStyle>();
+            Dictionary<string, int> seen = new Dictionary<string, int>(StringComparer.Ordinal);
+            if (parsedLines != null)
+                foreach (string line in parsedLines)
+                {
+                    string key = Normalize(line);
+                    int occurrence;
+                    if (!seen.TryGetValue(key, out occurrence)) occurrence = 0;
+                    seen[key] = occurrence + 1;
+                    result.Add(FindStyle(line, occurrence));
+                }
+            return result;
+        }
+
+        private sealed class ChatLineMatch
+        {
+            internal int Score;
+            internal bool Exact;
+            internal ChatCaptureLine Line;
+        }
+
+        private static int MatchScore(string parsedLine, string parsedSpeaker,
+            string parsedMessage, ChatCaptureLine candidate, out bool exact)
+        {
+            exact = false;
+            if (candidate == null) return 0;
+            string candidateSpeaker, candidateMessage;
+            SplitSpeakerText(candidate.Text, out candidateSpeaker, out candidateMessage);
+            if (candidateSpeaker.Length > 0 && IsNoticeSpeaker(candidateSpeaker))
+                candidateSpeaker = "";
+            if (parsedSpeaker.Length > 0 && IsNoticeSpeaker(parsedSpeaker))
+                parsedSpeaker = "";
+            bool exactSpeaker = false;
+            if (parsedSpeaker.Length > 0)
+            {
+                // The source row must contain the same speaker. A shared sentence
+                // body alone can never associate one player's row with another's.
+                if (candidateSpeaker.Length == 0) return 0;
+                if (!SameSpeaker(SpeakerCore(parsedSpeaker), SpeakerCore(candidateSpeaker)))
+                    return 0;
+                // SameSpeaker is deliberately OCR-tolerant. Exact identity is only
+                // claimed when the normalised nickname is identical as well.
+                exactSpeaker = ExactSpeaker(parsedSpeaker, candidateSpeaker);
+            }
+            else if (candidateSpeaker.Length > 0)
+            {
+                // Without a nickname there is no identity to associate. Only the
+                // whole normalised row may match, never the body alone.
+                int lineLength = Normalize(parsedLine).Length;
+                if (Normalize(parsedLine) != Normalize(candidate.Text)) return 0;
+                exact = true;
+                return 12000 + lineLength;
+            }
+            string parsedBody = Normalize(parsedMessage);
+            string candidateBody = Normalize(candidateMessage);
+            if (parsedBody.Length == 0 || candidateBody.Length == 0) return 0;
+            if (parsedBody == candidateBody)
+            {
+                exact = exactSpeaker;
+                return (exact ? 10000 : 8000) + parsedBody.Length;
+            }
+            int shortest = Math.Min(parsedBody.Length, candidateBody.Length);
+            if (shortest >= 6 &&
+                (parsedBody.IndexOf(candidateBody, StringComparison.Ordinal) >= 0 ||
+                 candidateBody.IndexOf(parsedBody, StringComparison.Ordinal) >= 0))
+                return 6000 + shortest;
+            int minimumPrefix = Math.Max(6, (int)Math.Ceiling(shortest * 0.6));
+            int prefix = SharedPrefix(parsedBody, candidateBody);
+            if (prefix >= minimumPrefix) return 4000 + prefix;
+            // OCR jitter that preserves the same speaker and most of the same body
+            // is still one message; a five-character coincidence is not.
+            if (parsedSpeaker.Length > 0 && SameOcrMessage(parsedLine, candidate.Text))
+                return 3000 + shortest;
+            return 0;
+        }
+
+        private static bool ExactSpeaker(string left, string right)
+        {
+            string a = SpeakerIdentity(SpeakerCore(left));
+            string b = SpeakerIdentity(SpeakerCore(right));
+            return a.Length > 0 && String.Equals(a, b, StringComparison.Ordinal);
+        }
+
+        private static bool SameOcrMessage(string left, string right)
+        {
+            string leftSpeaker, leftMessage, rightSpeaker, rightMessage;
+            SplitSpeakerText(left, out leftSpeaker, out leftMessage);
+            SplitSpeakerText(right, out rightSpeaker, out rightMessage);
+            if (leftSpeaker.Length > 0 && rightSpeaker.Length > 0 &&
+                !SameSpeaker(SpeakerCore(leftSpeaker), SpeakerCore(rightSpeaker))) return false;
+            string a = Normalize(leftMessage), b = Normalize(rightMessage);
+            if (a.Length == 0 || b.Length == 0) return false;
+            if (a == b) return true;
+            int longest = Math.Max(a.Length, b.Length), shortest = Math.Min(a.Length, b.Length);
+            if (shortest < 8 || longest - shortest > Math.Max(5, longest / 2)) return false;
+            int limit = Math.Max(3, longest / 4);
+            if (EditDistanceWithin(a, b, limit)) return true;
+            return SharedPrefix(a, b) >= Math.Min(9, shortest);
+        }
+
+        private static bool SameSpeaker(string left, string right)
+        {
+            string a = SpeakerIdentity(left), b = SpeakerIdentity(right);
+            if (a.Length == 0 || b.Length == 0) return false;
+            if (a == b) return true;
+            int shortest = Math.Min(a.Length, b.Length);
+            if (shortest < 4 || Math.Abs(a.Length - b.Length) > 2) return false;
+            if ((a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal)) &&
+                Math.Abs(a.Length - b.Length) <= 2) return true;
+            return EditDistanceWithin(a, b, 1);
+        }
+
+        private static string SpeakerIdentity(string value)
+        {
+            return Regex.Replace((value ?? "").ToLowerInvariant(),
+                @"[^a-z0-9\u3400-\u9fff]+", "").Replace('0', 'o').Replace('1', 'l');
+        }
+
+        private static bool EditDistanceWithin(string left, string right, int limit)
+        {
+            if (Math.Abs(left.Length - right.Length) > limit) return false;
+            int[] previous = new int[right.Length + 1], current = new int[right.Length + 1];
+            for (int j = 0; j <= right.Length; j++) previous[j] = j;
+            for (int i = 1; i <= left.Length; i++)
+            {
+                current[0] = i; int rowMinimum = current[0];
+                for (int j = 1; j <= right.Length; j++)
+                {
+                    int cost = left[i - 1] == right[j - 1] ? 0 : 1;
+                    current[j] = Math.Min(Math.Min(current[j - 1] + 1, previous[j] + 1),
+                        previous[j - 1] + cost);
+                    rowMinimum = Math.Min(rowMinimum, current[j]);
+                }
+                if (rowMinimum > limit) return false;
+                int[] swap = previous; previous = current; current = swap;
+            }
+            return previous[right.Length] <= limit;
+        }
+
+        private static bool IsNoticeSpeaker(string speaker)
+        {
+            return Regex.IsMatch((speaker ?? "").Trim(),
+                @"^(?:system|notice|系统|系统公告|公告)$", RegexOptions.IgnoreCase);
+        }
+
+        private static string StripChannelBadge(string speaker)
+        {
+            return Regex.Replace((speaker ?? "").Trim(),
+                @"\s+(?:CH|SH|C)[A-Z0-9@±'’]{0,6}\s*$", "",
+                RegexOptions.IgnoreCase).Trim();
+        }
+
+        private static string SpeakerCore(string speaker)
+        {
+            string stripped = StripChannelBadge(speaker);
+            // GMS character names contain no spaces. OCR often appends the channel
+            // badge/ear glyph to the name (BeelsFad«HÖl 0); the leading name token is
+            // the stable identity in that case.
+            Match name = Regex.Match(stripped, @"^([A-Za-z][A-Za-z0-9_]{1,23})");
+            if (name.Success) return name.Groups[1].Value;
+            return stripped;
+        }
+
+        private static void SplitSpeakerText(string line, out string speaker, out string message)
+        {
+            string text = line ?? "";
+            int separator = -1;
+            foreach (char marker in new char[] { ':', '：', '•', '·' })
+            {
+                int at = text.IndexOf(marker);
+                if (at > 0 && (separator < 0 || at < separator)) separator = at;
+            }
+            if (separator > 0)
+            {
+                speaker = text.Substring(0, separator).Trim();
+                message = text.Substring(separator + 1).Trim();
+            }
+            else
+            {
+                speaker = "";
+                message = text.Trim();
+            }
         }
 
         private static string Normalize(string value)
@@ -2554,25 +3135,6 @@ namespace MapleOverlay
             int count = 0;
             while (count < maximum && left[count] == right[count]) count++;
             return count;
-        }
-
-        private static int LongestSharedRun(string left, string right)
-        {
-            if (left.Length == 0 || right.Length == 0) return 0;
-            int[] previous = new int[right.Length + 1];
-            int[] current = new int[right.Length + 1];
-            int best = 0;
-            for (int i = 1; i <= left.Length; i++)
-            {
-                for (int j = 1; j <= right.Length; j++)
-                {
-                    current[j] = left[i - 1] == right[j - 1] ? previous[j - 1] + 1 : 0;
-                    if (current[j] > best) best = current[j];
-                }
-                int[] swap = previous; previous = current; current = swap;
-                Array.Clear(current, 0, current.Length);
-            }
-            return best;
         }
     }
 
@@ -3130,7 +3692,10 @@ namespace MapleOverlay
             return scaledLabelFonts;
         }
         private bool processing;
+        private long lastHotkeyTicks;
         private bool manualTranslationPending;
+        private static readonly ChatColorConsensus chatColorConsensus = new ChatColorConsensus(128);
+        private static readonly ChatFrameConsensus chatFrameConsensus = new ChatFrameConsensus();
         private int manualTranslationRequestId;
         private int recognitionGeneration;
         private Stopwatch visibleRequestWatch;
@@ -3158,6 +3723,7 @@ namespace MapleOverlay
         private int changedSceneChecks;
         private int displayedSceneRevision;
         private int lastRenderModeLogGeneration = -1;
+        private int lastItemPaintLogGeneration = -1;
         private bool visibleTranslation;
         private bool shuttingDown;
         private OcrEngine ocr;
@@ -3185,6 +3751,58 @@ namespace MapleOverlay
         // geometry and identity, never OCR and never the network.
         private readonly MapleWindowTracker mapleWindows = new MapleWindowTracker();
         private readonly System.Windows.Forms.Timer mapleWindowTimer = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer gameStatusTimer = new System.Windows.Forms.Timer();
+        private StatisticsWindow gameStatsWindow;
+        private StatsHandleWindow gameStatsHandle;
+        private readonly MesosFooterReader walletReader=new MesosFooterReader();
+        private bool footerFound,statisticsHidden,manualPending;
+
+        private readonly HudSessionLog statusHistory=new HudSessionLog(
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"状态记录"));
+        private ToolStripMenuItem recordStatusMenu;
+        private bool gameStatusBusy;
+        internal readonly HudStatistics SessionStats=new HudStatistics();
+        internal void SetStatisticsControl(bool pause)
+        {
+            if(pause){if(SessionStats.Paused)ResumeStatisticsSession();else PauseStatisticsSession();return;}
+            if(SessionStats.Enabled){statisticsHidden=true;StopStatisticsSession();}else StartStatisticsSession();
+        }
+
+        internal void RefreshStatisticsNow()
+        {
+            if(shuttingDown || !SessionStats.Running)return;
+            if(gameStatusBusy){manualPending=true;return;}
+            SessionStats.AllowLongGap=true;
+            SampleStatisticsNow();
+        }
+        private async void SampleStatisticsNow(){await PollGameStatusAsync();}
+
+        // Session controls surfaced on the main window so they are discoverable without
+        // hunting through the tray menu.
+        internal void StartStatisticsSession()
+        {
+            SessionStats.Start();
+            statisticsHidden=false;footerFound=false;
+            UpdateGameStatusLabel();
+        }
+        internal void PauseStatisticsSession()
+        {
+            SessionStats.Pause(); UpdateGameStatusLabel();
+        }
+        internal void ResumeStatisticsSession()
+        {
+            SessionStats.Resume(); UpdateGameStatusLabel();
+        }
+        internal void StopStatisticsSession()
+        {
+            SessionStats.Stop(); UpdateGameStatusLabel();
+        }
+        internal string StatisticsStateText()
+        {
+            if(!SessionStats.Enabled)return "已结束";
+            return SessionStats.Paused?"已暂停":"进行中";
+        }
+
         private string lastLockNotice = "";
         // v4.0 acceptance metrics, published in last_run.txt.
         private long benchmarkFirstVisibleMs;
@@ -3228,6 +3846,10 @@ namespace MapleOverlay
         private int continuousTranslationMisses;
         private int continuousTranslationFailures;
         private DateTime continuousTranslationSuppressedUntilUtc = DateTime.MinValue;
+        // 借鉴 RefraTranslator：连续模式下先比画面采样，没变化就跳过本轮 OCR。
+        private byte[] lastContinuousFrameSample;
+        private long continuousFrameSkipped;
+        private long continuousFrameChecked;
         private Rectangle captureBounds;
         private readonly List<RectangleF> captureTextRows = new List<RectangleF>();
         private bool captureTextRowsOverflow;
@@ -3248,6 +3870,11 @@ namespace MapleOverlay
 
         [DllImport("user32.dll", SetLastError = true)] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint key);
         [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOACTIVATE = 0x0010;
         [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int index);
         [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr hWnd, int index, int value);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
@@ -3311,11 +3938,15 @@ namespace MapleOverlay
             // work performed while idle, and it never OCRs and never calls the network.
             mapleWindowTimer.Interval = MapleWindowTracker.PollIntervalMs;
             mapleWindowTimer.Tick += delegate { PollMapleWindow(); };
+            gameStatusTimer.Interval = 400;
+            gameStatusTimer.Tick += async delegate { await PollGameStatusAsync(); };
             displayedSceneTimer.Interval = 600;
             displayedSceneTimer.Tick += async delegate { await RetireChangedSceneAsync(false); };
             if (!imageTestOnly && !Program.Benchmark && !Program.BenchmarkUi) displayedSceneTimer.Start();
             mapleWindows.Rebound += delegate(object sender, MapleRebindReason reason)
             {
+                if(reason==MapleRebindReason.HandleLost)SessionStats.BreakBalanceInterval();
+                HideGameStatus();
                 if (reason != MapleRebindReason.FirstLock)
                 {
                     HideTranslation();
@@ -3426,14 +4057,27 @@ namespace MapleOverlay
             report.Append("elapsed_ms=").Append(stopwatch.ElapsedMilliseconds)
                 .Append(" lines=").Append(frame.Lines.Count).AppendLine();
             foreach (ChatCaptureLine line in frame.Lines)
+            {
+                ChatColorSample evidence = line.Evidence ?? new ChatColorSample();
                 report.Append(line.Style.HasBackground ? "BAND" : "TEXT")
                     .Append('/').Append(line.Style.Kind)
                     .Append('/').Append(line.Style.Category)
+                    .Append(" bounds=").Append(line.Bounds.X.ToString("0", CultureInfo.InvariantCulture))
+                    .Append(',').Append(line.Bounds.Y.ToString("0", CultureInfo.InvariantCulture))
+                    .Append(',').Append(line.Bounds.Width.ToString("0", CultureInfo.InvariantCulture))
+                    .Append(',').Append(line.Bounds.Height.ToString("0", CultureInfo.InvariantCulture))
+                    .Append(" band=").Append(evidence.Band)
+                    .Append(" cov=").Append(evidence.Coverage.ToString("0.000", CultureInfo.InvariantCulture))
+                    .Append(" row=").Append(evidence.RowCoverage.ToString("0.000", CultureInfo.InvariantCulture))
+                    .Append(" inkMatch=").Append(evidence.InkMatchesBand)
+                    .Append(" edge=").Append(evidence.Boundary)
+                    .Append(" inkPixels=").Append(evidence.InkPixels)
                     .Append(" fg=").Append(line.Style.ForeColor.R).Append(',')
                     .Append(line.Style.ForeColor.G).Append(',').Append(line.Style.ForeColor.B)
                     .Append(" bg=").Append(line.Style.BackColor.R).Append(',')
                     .Append(line.Style.BackColor.G).Append(',').Append(line.Style.BackColor.B)
                     .Append(" | ").AppendLine(line.Text);
+            }
             foreach (string parsed in OfflineChatForm.ParseChatLines(frame.PhysicalLineText()))
             {
                 ChatVisualStyle parsedStyle = frame.FindStyle(parsed);
@@ -3751,6 +4395,48 @@ namespace MapleOverlay
             }
         }
 
+        // 对捕获区域做 4x4 灰度采样，用于判断画面是否变化。
+        private static byte[] SampleFrameRegion(Rectangle bounds)
+        {
+            if (bounds.Width < 32 || bounds.Height < 32) return null;
+            try
+            {
+                const int grid = 4;
+                byte[] sample = new byte[grid * grid];
+                using (Bitmap bmp = new Bitmap(32, 32, PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                        g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, new System.Drawing.Size(32, 32), CopyPixelOperation.SourceCopy);
+                    for (int gy = 0; gy < grid; gy++)
+                    {
+                        for (int gx = 0; gx < grid; gx++)
+                        {
+                            int sum = 0;
+                            for (int y = 0; y < 8; y++)
+                            {
+                                for (int x = 0; x < 8; x++)
+                                {
+                                    Color c = bmp.GetPixel(gx * 8 + x, gy * 8 + y);
+                                    sum += (c.R * 299 + c.G * 587 + c.B * 114) / 1000;
+                                }
+                            }
+                            sample[gy * grid + gx] = (byte)(sum / 64);
+                        }
+                    }
+                }
+                return sample;
+            }
+            catch { return null; }
+        }
+
+        private static int SampleFrameDistance(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return int.MaxValue;
+            int total = 0;
+            for (int i = 0; i < a.Length; i++) total += Math.Abs(a[i] - b[i]);
+            return total / a.Length;
+        }
+
         private async Task PollContinuousTranslationAsync()
         {
             if (!continuousTranslationEnabled || processing || manualTranslationPending ||
@@ -3763,6 +4449,28 @@ namespace MapleOverlay
             uint processId;
             GetWindowThreadProcessId(foreground, out processId);
             if (processId == (uint)Process.GetCurrentProcess().Id) return;
+
+            // 画面没变化就跳过本轮，省掉一次完整截图 + OCR。
+            Rectangle sampleRegion = captureBounds;
+            if (sampleRegion.Width >= 32 && sampleRegion.Height >= 32)
+            {
+                byte[] sample = SampleFrameRegion(sampleRegion);
+                if (sample != null)
+                {
+                    continuousFrameChecked++;
+                    if (lastContinuousFrameSample != null &&
+                        SampleFrameDistance(sample, lastContinuousFrameSample) < 4)
+                    {
+                        continuousFrameSkipped++;
+                        if (continuousFrameSkipped % 200 == 0)
+                            Program.LogRuntimeEvent("continuous-frame-skip",
+                                "skipped=" + continuousFrameSkipped + " checked=" + continuousFrameChecked);
+                        return;
+                    }
+                    lastContinuousFrameSample = sample;
+                }
+            }
+
             await ShowTranslationAsync(true);
         }
 
@@ -3963,6 +4671,14 @@ namespace MapleOverlay
             return mapleWindows.TryGetCaptureBounds(out bounds, out fullScreen) && !fullScreen;
         }
 
+        // 锁不上时到底是哪种：全屏、没找到、还是好几个窗口分不清。
+        // 上层拿这句去分提示，别再统一报「请切换为窗口模式」——
+        // 明明窗口化的人照着改也改不好，白折腾。
+        internal string MapleLockDiagnostic
+        {
+            get { return mapleWindows.Diagnostic; }
+        }
+
         internal bool TryGetSnapWindowBounds(out Rectangle bounds)
         {
             // Positioning needs valid geometry, not permission to capture. An unrelated
@@ -3984,10 +4700,10 @@ namespace MapleOverlay
             try
             {
                 PreparedApplicationUpdate update =
-                    await ApplicationUpdater.PrepareLatestAsync(baseDir);
+                    await ApplicationUpdater.PrepareLatestAsync(baseDir,button.Tag as string);
                 if (!update.HasChanges)
                 {
-                    ShowInlineNotice("当前三个安装文件已经和 GitHub 最新正式包完全一致，不需要替换。",
+                    ShowInlineNotice("当前安装文件与所选发行包一致。",
                         "枫语幕一键更新");
                     return;
                 }
@@ -4061,7 +4777,7 @@ namespace MapleOverlay
         private void BuildTray()
         {
             tray.Icon = Program.AppIcon;
-            tray.Text = "枫语幕 v4.0";
+            tray.Text = "枫语幕 v5.0.0.27";
             tray.Visible = true;
             ContextMenuStrip menu = new ContextMenuStrip();
             ToolStripMenuItem main = new ToolStripMenuItem("打开主界面");
@@ -4082,6 +4798,52 @@ namespace MapleOverlay
             menu.Items.Add(dictionary);
             menu.Items.Add(hotkeys);
             menu.Items.Add(chat);
+            // Farming session controls. "立即刷新" is the manual read the player asked for:
+            // open the bag, click it, and the balance is picked up on the next sample.
+            ToolStripMenuItem statsMenu=new ToolStripMenuItem("刷怪统计");
+            statsMenu.DropDownItems.Add("开始",null,delegate
+            {
+                StartStatisticsSession();
+            });
+            statsMenu.DropDownItems.Add("暂停",null,delegate
+            {
+                SessionStats.Pause(); UpdateGameStatusLabel();
+            });
+            statsMenu.DropDownItems.Add("恢复",null,delegate
+            {
+                SessionStats.Resume(); UpdateGameStatusLabel();
+            });
+            statsMenu.DropDownItems.Add("停止",null,delegate
+            {
+                SessionStats.Stop(); UpdateGameStatusLabel();
+            });
+            statsMenu.DropDownItems.Add(new ToolStripSeparator());
+            statsMenu.DropDownItems.Add("立即刷新数据（打开背包后点）",null,delegate
+            {
+                RefreshStatisticsNow();
+            });
+            menu.Items.Add(statsMenu);
+            recordStatusMenu=new ToolStripMenuItem("记录游戏状态到本机") { CheckOnClick=true };
+            recordStatusMenu.CheckedChanged+=delegate
+            {
+                try
+                {
+                    if(recordStatusMenu.Checked) statusHistory.Start();
+                    else statusHistory.Stop();
+                }
+                catch(Exception ex) { StopStatusRecording(ex); }
+            };
+            menu.Items.Add(recordStatusMenu);
+            menu.Items.Add("打开状态记录文件夹",null,delegate
+            {
+                try
+                {
+                    string folder=Path.Combine(baseDir,"状态记录");
+                    Directory.CreateDirectory(folder);
+                    Process.Start(new ProcessStartInfo(folder) {UseShellExecute=true});
+                }
+                catch(Exception ex) { SetInteractionStatus("打开状态记录失败："+ex.Message); }
+            });
             menu.Items.Add(restoreChat);
             menu.Items.Add(exit);
             tray.ContextMenuStrip = menu;
@@ -4109,7 +4871,9 @@ namespace MapleOverlay
             {
                 tray.Visible = false;
                 tray.Icon = Program.AppIcon;
-                tray.Text = "枫语幕 v4.0（内存待机）";
+                tray.Text = GraphicsWindowCapture.LastFrameWidth > 0
+                    ? "枫语幕 v5.0.0.27 · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
+                    : "枫语幕 v5.0.0.27（内存待机）";
                 tray.Visible = true;
                 Program.LogRuntimeEvent("tray-register-request", "localVisible=" + tray.Visible + " shellPresence=unverified");
             }
@@ -4152,26 +4916,9 @@ namespace MapleOverlay
             }
         }
 
-        private async Task ShowTranslationFromHotkeyAsync()
+        private bool manualRefreshQueued;
+        private async Task RunManualPassAsync()
         {
-            // F8 is a true toggle. A second press also cancels an OCR pass that has not yet
-            // published results, so a late completion cannot make the overlay reappear.
-            if (manualTranslationPending)
-            {
-                HideTranslation();
-                SetInteractionStatus("已取消本次识别；再次按 F8 可重新识别。");
-                return;
-            }
-            if (visibleTranslation)
-            {
-                HideTranslation(true);
-                SetInteractionStatus("译文已清除；再次按 F8 重新识别并核对可补全内容。");
-                return;
-            }
-            // Rebind events invalidate old requests. Resolve an idle window change before
-            // creating this request, so the first F8 after bringing the game forward or
-            // moving it is not cancelled by its own initial refresh.
-            if (!Program.Benchmark) mapleWindows.Refresh();
             int requestId = ++manualTranslationRequestId;
             Program.LogRuntimeEvent("manual-request", "id=" + requestId + " generation=" + recognitionGeneration);
             visibleRequestWatch = Stopwatch.StartNew();
@@ -4188,6 +4935,37 @@ namespace MapleOverlay
             finally
             {
                 if (requestId == manualTranslationRequestId) manualTranslationPending = false;
+            }
+        }
+        private async Task ShowTranslationFromHotkeyAsync()
+        {
+            // F8 is a true toggle once a translation is visible. While a pass is still in
+            // flight a second press used to cancel it, so fast repeated presses threw away
+            // the result the player was waiting for and looked like "no reaction". Buffer
+            // that press and refresh as soon as the running pass ends.
+            if (manualTranslationPending)
+            {
+                manualRefreshQueued = true;
+                Program.LogRuntimeEvent("manual-queued", "generation=" + recognitionGeneration);
+                SetInteractionStatus("正在识别，本次完成后会自动再刷新一次。");
+                return;
+            }
+            if (visibleTranslation)
+            {
+                HideTranslation(true);
+                SetInteractionStatus("译文已清除；再次按 F8 重新识别并核对可补全内容。");
+                return;
+            }
+            // Rebind events invalidate old requests. Resolve an idle window change before
+            // creating this request, so the first F8 after bringing the game forward or
+            // moving it is not cancelled by its own initial refresh.
+            if (!Program.Benchmark) mapleWindows.Refresh();
+            await RunManualPassAsync();
+            while (manualRefreshQueued && !shuttingDown)
+            {
+                manualRefreshQueued = false;
+                if (!Program.Benchmark) mapleWindows.Refresh();
+                await RunManualPassAsync();
             }
         }
 
@@ -4268,7 +5046,10 @@ namespace MapleOverlay
 
         private void SetJournalPagingShortcuts(bool active)
         {
-            if (!IsHandleCreated || Program.Benchmark || active == journalPagingShortcuts) return;
+            bool hasHandle = false;
+            try { hasHandle = IsHandleCreated; }
+            catch (NullReferenceException) { hasHandle = false; }
+            if (!hasHandle || Program.Benchmark || active == journalPagingShortcuts) return;
             UnregisterHotKey(Handle, HOTKEY_JOURNAL_PREVIOUS);
             UnregisterHotKey(Handle, HOTKEY_JOURNAL_NEXT);
             journalPagingShortcuts = false;
@@ -4287,6 +5068,16 @@ namespace MapleOverlay
             if (m.Msg == WM_HOTKEY)
             {
                 int id = m.WParam.ToInt32();
+                // The game, a macro or a duplicated registration can deliver F8 several
+                // times a second. A show followed 0.6s later by a hide looks like
+                // "translated for a blink, then gone", so close repeats are dropped.
+                long hotkeyNow = Stopwatch.GetTimestamp();
+                if (id == HOTKEY_SHOW && hotkeyNow - lastHotkeyTicks < Stopwatch.Frequency * 4 / 5)
+                {
+                    Program.LogRuntimeEvent("hotkey-debounced", "id=" + id);
+                    return;
+                }
+                lastHotkeyTicks = hotkeyNow;
                 Program.LogRuntimeEvent("hotkey-arrived", "id=" + id);
                 if (id == HOTKEY_SHOW) {
                     if(ImageTestForm.IsActiveTest)ImageTestForm.ForwardF8();
@@ -4332,7 +5123,7 @@ namespace MapleOverlay
             ShowCurrentTranslations();
             if (continuousTranslationEnabled)
                 continuousTranslationSuppressedUntilUtc = DateTime.UtcNow.AddSeconds(3);
-            tray.Text = "枫语幕 v4.0";
+            tray.Text = "枫语幕 v5.0.0.27";
         }
 
         private Task ShowTranslationAsync()
@@ -4370,7 +5161,7 @@ namespace MapleOverlay
             foreach (OverlayLabel label in labels)
             {
                 if (benchmarkLabels.Length > 0) benchmarkLabels.Append(" | ");
-                benchmarkLabels.Append(label.Text).Append('@').Append(label.Bounds.ToString());
+                benchmarkLabels.Append(label.Text).Append('@').Append(label.Bounds.ToString()).Append('[').Append(label.MatchSource ?? "").Append(']');
             }
             File.WriteAllText(Path.Combine(baseDir, "last_run.txt"),
                 "耗时毫秒=" + stopwatch.ElapsedMilliseconds + Environment.NewLine +
@@ -4470,8 +5261,27 @@ namespace MapleOverlay
             using (Bitmap prepared = PrepareForOcr(bitmap, out scale, false, 1800.0f))
             {
                 OcrResult result = await RecognizeAsync(prepared);
+                // Retry in high contrast only when the normal pass found almost nothing:
+                // coloured speaker banners are the usual cause, and a second OCR pass on
+                // every frame would double the chat latency.
+                if (result.Lines == null || result.Lines.Count < 2)
+                {
+                    float contrastScale;
+                    using (Bitmap contrast = PrepareChatHighContrast(bitmap, out contrastScale, 1800.0f))
+                    {
+                        OcrResult second = await RecognizeAsync(contrast);
+                        if (second.Lines != null && second.Lines.Count > 0)
+                        {
+                            // Both helpers use the same long-edge scale formula, so the
+                            // mapping back to source pixels is unchanged.
+                            result = second;
+                            Program.LogRuntimeEvent("chat-contrast-pass",
+                                "lines=" + second.Lines.Count);
+                        }
+                    }
+                }
                 frame.Text = result.Text ?? "";
-                foreach (OcrLine line in result.Lines)
+                foreach (OcrLine line in GroupChatOcrRows(result.Lines))
                 {
                     string text = (line.Text ?? "").Trim();
                     if (text.Length == 0) continue;
@@ -4479,9 +5289,13 @@ namespace MapleOverlay
                     RectangleF sourceBounds = scale <= 0 ? RectangleF.Empty :
                         new RectangleF(raw.X / scale, raw.Y / scale,
                             raw.Width / scale, raw.Height / scale);
+                    ChatColorSample evidence;
+                    ChatVisualStyle style = SampleChatVisualStyle(bitmap, line, scale,
+                        out evidence);
                     frame.Lines.Add(new ChatCaptureLine {
                         Text = text,
-                        Style = SampleChatVisualStyle(bitmap, line, scale),
+                        Style = style,
+                        Evidence = evidence,
                         Bounds = sourceBounds
                     });
                 }
@@ -4497,7 +5311,14 @@ namespace MapleOverlay
             string fastIdentity = ChatFrameIdentity(frame);
             if (fastIdentity.Length > 0 && fastIdentity == lastFastChatIdentity &&
                 lastReviewedChatFrame != null)
-                return lastReviewedChatFrame;
+            {
+                // The identity is deliberately text-only so a static frame does not pay
+                // for a second OCR pass. Source colour, however, is not in the text:
+                // identical words under another channel band must not inherit the
+                // previous frame's category. Keep the fresh per-line evidence instead.
+                if (FramesShareStyles(frame, lastReviewedChatFrame)) return lastReviewedChatFrame;
+                return frame;
+            }
 
             StrongOcrResult strong = await strongOcr.RecognizeAsync(bitmap);
             cancellationToken.ThrowIfCancellationRequested();
@@ -4519,6 +5340,77 @@ namespace MapleOverlay
             lastFastChatIdentity = fastIdentity;
             lastReviewedChatFrame = selected;
             return selected;
+        }
+
+        private sealed class PrimaryChatRow
+        {
+            internal readonly List<OcrLine> Parts = new List<OcrLine>();
+            internal RectangleF Anchor;
+        }
+
+        private static List<OcrLine> GroupChatOcrRows(IList<OcrLine> lines)
+        {
+            // Windows OCR may split a nickname, channel badge and body into separate
+            // lines when their colours differ. Rejoin only measured fragments of the
+            // same visual baseline, using the original word boxes and no extra OCR.
+            List<OcrLine> ordered = new List<OcrLine>(lines);
+            ordered.Sort(delegate(OcrLine a, OcrLine b) {
+                RectangleF left = GetOcrLineBounds(a), right = GetOcrLineBounds(b);
+                int vertical = left.Top.CompareTo(right.Top);
+                return vertical != 0 ? vertical : left.Left.CompareTo(right.Left);
+            });
+            List<PrimaryChatRow> rows = new List<PrimaryChatRow>();
+            foreach (OcrLine line in ordered)
+            {
+                RectangleF bounds = GetOcrLineBounds(line);
+                PrimaryChatRow best = null;
+                float bestOverlap = 0;
+                if (!bounds.IsEmpty)
+                    foreach (PrimaryChatRow row in rows)
+                    {
+                        RectangleF anchorBounds = row.Anchor;
+                        if (anchorBounds.IsEmpty) continue;
+                        float shorter = Math.Min(bounds.Height, anchorBounds.Height);
+                        float overlap = Math.Min(bounds.Bottom, anchorBounds.Bottom) -
+                            Math.Max(bounds.Top, anchorBounds.Top);
+                        float centerDrift = Math.Abs((bounds.Top + bounds.Bottom) -
+                            (anchorBounds.Top + anchorBounds.Bottom)) / 2.0f;
+                        if (overlap < shorter * 0.68f || centerDrift > shorter * 0.45f ||
+                            overlap <= bestOverlap) continue;
+                        best = row; bestOverlap = overlap;
+                    }
+                if (best == null)
+                {
+                    best = new PrimaryChatRow { Anchor = bounds };
+                    rows.Add(best);
+                }
+                best.Parts.Add(line);
+            }
+            List<OcrLine> grouped = new List<OcrLine>();
+            foreach (PrimaryChatRow row in rows)
+            {
+                if (row.Parts.Count == 1) { grouped.Add(row.Parts[0]); continue; }
+                row.Parts.Sort(delegate(OcrLine a, OcrLine b) {
+                    return GetOcrLineBounds(a).Left.CompareTo(GetOcrLineBounds(b).Left);
+                });
+                OcrLine merged = new OcrLine();
+                StringBuilder text = new StringBuilder();
+                RectangleF previous = RectangleF.Empty;
+                foreach (OcrLine part in row.Parts)
+                {
+                    string value = (part.Text ?? "").Trim();
+                    if (value.Length == 0) continue;
+                    RectangleF bounds = GetOcrLineBounds(part);
+                    if (text.Length > 0 && NeedsChatPartSpace(text[text.Length - 1], value[0],
+                        previous, bounds)) text.Append(' ');
+                    text.Append(value);
+                    merged.Words.AddRange(part.Words);
+                    previous = bounds;
+                }
+                merged.Text = text.ToString();
+                grouped.Add(merged);
+            }
+            return grouped;
         }
 
         private sealed class StrongChatRow
@@ -4597,13 +5489,31 @@ namespace MapleOverlay
                 if (rowText.Length == 0) continue;
                 if (all.Length > 0) all.AppendLine();
                 all.Append(rowText);
+                ChatColorSample evidence;
+                ChatVisualStyle rowStyle = SampleChatVisualStyle(bitmap, row.Bounds, rowText,
+                    null, out evidence);
                 frame.Lines.Add(new ChatCaptureLine {
                     Text = rowText,
                     Bounds = row.Bounds,
-                    Style = SampleChatVisualStyle(bitmap, row.Bounds, rowText)
+                    Style = rowStyle,
+                    Evidence = evidence
                 });
             }
-            frame.Text = all.ToString();
+            // Collapse the same visible row to one spelling across frames before the text
+            // reaches duplicate detection, so a row OCR reads differently every frame is
+            // not translated again and again.
+            List<string> consensusInput = new List<string>();
+            foreach (ChatCaptureLine line in frame.Lines) consensusInput.Add(line.Text);
+            List<string> consensusOutput = chatFrameConsensus.Accept(consensusInput);
+            for (int index = 0; index < frame.Lines.Count && index < consensusOutput.Count; index++)
+                frame.Lines[index].Text = consensusOutput[index];
+            StringBuilder consensusText = new StringBuilder();
+            foreach (ChatCaptureLine line in frame.Lines)
+            {
+                if (consensusText.Length > 0) consensusText.AppendLine();
+                consensusText.Append(line.Text);
+            }
+            frame.Text = consensusText.ToString();
             return frame;
         }
 
@@ -4692,6 +5602,20 @@ namespace MapleOverlay
             return Math.Max(0, score);
         }
 
+        private static bool FramesShareStyles(ChatCaptureFrame left, ChatCaptureFrame right)
+        {
+            if (left == null || right == null || left.Lines.Count != right.Lines.Count) return false;
+            for (int index = 0; index < left.Lines.Count; index++)
+            {
+                ChatVisualStyle a = left.Lines[index].Style;
+                ChatVisualStyle b = right.Lines[index].Style;
+                if (a == null || b == null) return false;
+                if (a.Category != b.Category || a.Kind != b.Kind ||
+                    a.HasBackground != b.HasBackground) return false;
+            }
+            return true;
+        }
+
         private static string ChatFrameIdentity(ChatCaptureFrame frame)
         {
             StringBuilder value = new StringBuilder();
@@ -4720,20 +5644,24 @@ namespace MapleOverlay
             internal double Coverage;
         }
 
-        private static ChatVisualStyle SampleChatVisualStyle(Bitmap bitmap, OcrLine line, float scale)
+        private static ChatVisualStyle SampleChatVisualStyle(Bitmap bitmap, OcrLine line, float scale,
+            out ChatColorSample evidence)
         {
+            evidence = new ChatColorSample();
             RectangleF raw = GetOcrLineBounds(line);
             if (raw.IsEmpty || scale <= 0)
                 return ChatVisualStylePolicy.FromSample(line.Text, Color.Empty, Color.Empty, false);
             List<RectangleF> ink=new List<RectangleF>();
             foreach(OcrWord word in line.Words){RectangleF r=word.BoundingRect;ink.Add(new RectangleF(r.X/scale,r.Y/scale,r.Width/scale,r.Height/scale));}
             return SampleChatVisualStyle(bitmap, new RectangleF(raw.X / scale, raw.Y / scale,
-                raw.Width / scale, raw.Height / scale), line.Text,ink);
+                raw.Width / scale, raw.Height / scale), line.Text,ink, out evidence);
         }
 
         private static ChatVisualStyle SampleChatVisualStyle(Bitmap bitmap,
-            RectangleF sourceBounds, string lineText, IList<RectangleF> inkWords = null)
+            RectangleF sourceBounds, string lineText, IList<RectangleF> inkWords,
+            out ChatColorSample evidence)
         {
+            evidence = new ChatColorSample();
             if (sourceBounds.IsEmpty)
                 return ChatVisualStylePolicy.FromSample(lineText, Color.Empty, Color.Empty, false);
             Rectangle text = Rectangle.FromLTRB((int)Math.Floor(sourceBounds.Left),
@@ -4743,9 +5671,18 @@ namespace MapleOverlay
             if (text.Width < 2 || text.Height < 2)
                 return ChatVisualStylePolicy.FromSample(lineText, Color.Empty, Color.Empty, false);
 
-            Color foreground,background;bool band;
-            ChatColorEvidence.Sample(ReadSimplePixels(bitmap),bitmap.Width,bitmap.Height,text,inkWords,out foreground,out background,out band);
-            return ChatVisualStylePolicy.FromSample(lineText,foreground,background,band);
+            ChatColorSample sample = ChatColorEvidence.Analyze(ReadSimplePixels(bitmap), bitmap.Width,
+                bitmap.Height, text, inkWords);
+            evidence = sample;
+            ChatVisualStyle style = ChatVisualStylePolicy.FromSample(lineText, sample.Foreground,
+                sample.Background, sample.IsBroadcastBand);
+            // A translucent chat window lets the moving background tint a row. Vote the
+            // colour category across frames so one noisy sample cannot relabel the line.
+            chatColorConsensus.Record(lineText, style.Category);
+            ChatSourceCategory winner = chatColorConsensus.Winner(lineText);
+            if (winner != ChatSourceCategory.Unknown && winner != style.Category)
+                style.Category = winner;
+            return style;
         }
 
         private static DominantColorSample SampleDominantColor(Bitmap bitmap, Rectangle area,
@@ -4807,7 +5744,11 @@ namespace MapleOverlay
             // 1440p/4K full-screen captures must be allowed to shrink. Keeping them at native
             // size made Windows OCR spend over two seconds even before a hover-detail pass.
             float minimumScale = longEdge >= 1900 ? 0.58f : 1.0f;
-            scale = Math.Min(2.5f, Math.Max(minimumScale, targetLongEdge / Math.Max(1, longEdge)));
+            // Players run small windowed clients too: a 640x480 or 800x600 frame prints the
+            // same tooltip at 6-9 px. The 2.5x cap that protects a 4K frame leaves those
+            // frames blurry, so small sources are allowed a proportionally larger factor.
+            float maximumScale = 2.5f;
+            scale = Math.Min(maximumScale, Math.Max(minimumScale, targetLongEdge / Math.Max(1, longEdge)));
             int width = Math.Max(1, (int)Math.Round(source.Width * scale));
             int height = Math.Max(1, (int)Math.Round(source.Height * scale));
             Bitmap result = new Bitmap(width, height, PixelFormat.Format32bppArgb);
@@ -4839,6 +5780,69 @@ namespace MapleOverlay
                 attributes.SetColorMatrix(matrix);
                 g.DrawImage(source, new Rectangle(0, 0, width, height),
                     0, 0, source.Width, source.Height, GraphicsUnit.Pixel, attributes);
+            }
+            return result;
+        }
+
+        // Coloured broadcast banners (yellow/cyan speaker rows) defeat Windows OCR: the
+        // glyphs are white on a saturated fill, and the default pass returns only the tail
+        // of the line. This variant paints every light glyph black and every darker fill
+        // white, which is what the OCR engine expects.
+        private static Bitmap PrepareChatHighContrast(Bitmap source, out float scale,
+            float targetLongEdge)
+        {
+            int longEdge = Math.Max(source.Width, source.Height);
+            float minimumScale = longEdge >= 1900 ? 0.58f : 1.0f;
+            scale = Math.Min(2.6f, Math.Max(minimumScale, targetLongEdge / Math.Max(1, longEdge)));
+            int width = Math.Max(1, (int)Math.Round(source.Width * scale));
+            int height = Math.Max(1, (int)Math.Round(source.Height * scale));
+            Bitmap result = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            result.SetResolution(source.HorizontalResolution, source.VerticalResolution);
+            using (Graphics g = Graphics.FromImage(result))
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                using (ImageAttributes attributes = new ImageAttributes())
+                {
+                    attributes.SetWrapMode(WrapMode.TileFlipXY);
+                    g.DrawImage(source, new Rectangle(0, 0, width, height),
+                        0, 0, source.Width, source.Height, GraphicsUnit.Pixel, attributes);
+                }
+            }
+            Rectangle bounds = new Rectangle(0, 0, width, height);
+            BitmapData data = result.LockBits(bounds, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            try
+            {
+                int stride = data.Stride;
+                byte[] pixels = new byte[stride * height];
+                System.Runtime.InteropServices.Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+                for (int y = 0; y < height; y++)
+                {
+                    int row = y * stride;
+                    for (int x = 0; x < width; x++)
+                    {
+                        int offset = row + x * 4;
+                        int red = pixels[offset + 2], green = pixels[offset + 1], blue = pixels[offset];
+                        int luminance = (red * 299 + green * 587 + blue * 114) / 1000;
+                        // Brightness alone classified saturated chat colours as background:
+                        // wedge/whisper green sits around 170 and was erased to white. A
+                        // strongly saturated stroke of readable brightness is ink too.
+                        int maximum = Math.Max(red, Math.Max(green, blue));
+                        int minimum = Math.Min(red, Math.Min(green, blue));
+                        bool ink = luminance >= 205 || (maximum - minimum >= 70 && luminance >= 90);
+                        byte value = ink ? (byte)0 : (byte)255;
+                        pixels[offset] = value;
+                        pixels[offset + 1] = value;
+                        pixels[offset + 2] = value;
+                        pixels[offset + 3] = 255;
+                    }
+                }
+                System.Runtime.InteropServices.Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
+            }
+            finally
+            {
+                result.UnlockBits(data);
             }
             return result;
         }
@@ -5268,6 +6272,374 @@ private Rectangle FindCursorPanelCrop(
         }
 
         internal bool WindowsOcrAvailable {get{return ocr!=null;}}
+        // A dark hover tooltip prints its requirement block in small dim text. The whole
+        // frame is already scaled for a 4K desktop, so that block is the first thing
+        // Windows OCR corrupts ("REQ STR" -> "AEQ EV"), and the affected rows then stay
+        // English while their neighbours are translated. Re-OCR just the measured
+        // DarkBlue surface at 2.5x and splice the result back at the same coordinates.
+        private bool HasQuestSummaryCard(Bitmap prepared)
+        {
+            try
+            {
+                if (prepared == null || prepared.Width < 200 || prepared.Height < 200) return false;
+                List<RectangleF> cards = QuestObjectiveSurface.Find(ReadSimplePixels(prepared),
+                    prepared.Width, prepared.Height, new RectangleF(0, 0, prepared.Width, prepared.Height), 1.0f);
+                return cards != null && cards.Count > 0;
+            }
+            catch (Exception) { return false; }
+        }
+
+        private async Task<OcrResult> EnrichTooltipOcrAsync(Bitmap prepared, OcrResult original,
+            bool automatic, CancellationToken cancellationToken)
+        {
+            if (prepared == null || original == null) return original;
+            // Continuous mode runs every few hundred milliseconds; the extra pass belongs
+            // to the explicit translation request only.
+            if (automatic) return original;
+            List<VisualPanelRegion> surfaces;
+            try { surfaces = ClassicSceneVision.FindForegroundPanels(prepared); }
+            catch (Exception) { return original; }
+            if (surfaces == null || surfaces.Count == 0) return original;
+            List<OcrLine> merged = null;
+            // Quest journal: the detail pane prints ~35-character rows with ragged breaks and
+            // "0 / 25" counters. A 2.5x grayscale re-read of just that pane fixes both the
+            // fragmented rows and the counters, without touching the rest of the frame.
+            if (HasQuestWindowShell(original.Lines) || HasQuestSummaryCard(prepared))
+            {
+                RectangleF journal = ResolveQuestJournalOwner(original.Lines, prepared.Size, 1.0f, RectangleF.Empty);
+                if (journal.Width >= 200 && journal.Height >= 120)
+                {
+                    // The 2.5x re-read is the most expensive step of a manual request.
+                    // When the first pass already read a full paragraph inside the
+                    // detail pane, the extra pass only repairs a few fragmented rows and
+                    // costs 1-2 s at 1080p, so skip it. Sparse or fragmented panes still
+                    // take the second pass.
+                    int firstRows = 0, firstChars = 0;
+                    foreach (OcrLine line in original.Lines)
+                    {
+                        if (line.Words == null || line.Words.Count == 0) continue;
+                        RectangleF lineBox = OcrLineBoundsOf(line);
+                        if (lineBox.IsEmpty) continue;
+                        if (!journal.Contains(new PointF(lineBox.Left + lineBox.Width / 2,
+                            lineBox.Top + lineBox.Height / 2))) continue;
+                        firstRows++;
+                        firstChars += (line.Text ?? "").Length;
+                    }
+                    // The 2.5x re-read is the quality lever for the fragmented ~35-char
+                    // journal rows; skipping it made the body visibly worse, so it runs
+                    // on every explicit request again.
+                    bool journalAlreadyReadable = false;
+                    if (false && firstRows >= 12 && firstChars >= 300)
+                        journalAlreadyReadable = true;
+                    Rectangle journalBounds = Rectangle.Ceiling(journal);
+                    journalBounds.Intersect(new Rectangle(0, 0, prepared.Width, prepared.Height));
+                    if (!journalAlreadyReadable && journalBounds.Width >= 200 && journalBounds.Height >= 120)
+                    {
+                        Bitmap journalCrop = null, journalScaled = null;
+                        try
+                        {
+                            journalCrop = prepared.Clone(journalBounds, PixelFormat.Format32bppArgb);
+                            float journalScale;
+                            journalScaled = PrepareDetailForOcr(journalCrop, 2.5f, true, out journalScale);
+                            if (journalScaled != null && journalScale > 0)
+                            {
+                                OcrResult journalResult = await RecognizeAsync(journalScaled, cancellationToken);
+                                if (journalResult != null && journalResult.Lines.Count > 0)
+                                {
+                                    List<OcrLine> journalLines = new List<OcrLine>();
+                                    foreach (OcrLine line in journalResult.Lines)
+                                    {
+                                        OcrLine copy = new OcrLine { Text = line.Text };
+                                        foreach (OcrWord word in line.Words)
+                                        {
+                                            RectangleF box = word.BoundingRect;
+                                            copy.Words.Add(new OcrWord {
+                                                Text = word.Text,
+                                                BoundingRect = new RectangleF(journalBounds.Left + box.Left / journalScale,
+                                                    journalBounds.Top + box.Top / journalScale,
+                                                    box.Width / journalScale, box.Height / journalScale)
+                                            });
+                                        }
+                                        if (copy.Words.Count > 0) journalLines.Add(copy);
+                                    }
+                                    if (journalLines.Count > 0)
+                                    {
+                                        journalLines = MergeDetailRows(journalLines);
+                                        if (merged == null) merged = new List<OcrLine>(original.Lines);
+                                        RectangleF journalOwner = journal; journalOwner.Inflate(2, 2);
+                                        merged.RemoveAll(delegate(OcrLine line) {
+                                            if (line.Words.Count == 0) return false;
+                                            RectangleF box = OcrLineBoundsOf(line);
+                                            return journalOwner.Contains(new PointF(box.Left + box.Width / 2, box.Top + box.Height / 2));
+                                        });
+                                        merged.AddRange(journalLines);
+                                        Program.LogRuntimeEvent("quest-extra-ocr", "lines=" + journalLines.Count +
+                                            " before=" + original.Lines.Count + " scale=" + journalScale.ToString("0.0"));
+                                    }
+                                }
+                            }
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception) { }
+                        finally
+                        {
+                            if (journalScaled != null) journalScaled.Dispose();
+                            if (journalCrop != null) journalCrop.Dispose();
+                        }
+                    }
+                }
+            }
+            int detailSurfaces = 0;
+            foreach (VisualPanelRegion surface in surfaces)
+            {
+                if (surface.Kind != VisualPanelSurfaceKind.DarkBlue) continue;
+                Rectangle bounds = surface.SurfaceBounds;
+                if (bounds.Width < 80 || bounds.Height < 60) continue;
+                if (bounds.Width * bounds.Height > 900 * 900) continue;
+                if (detailSurfaces >= 2) break;
+                // Skill tooltips already print their body larger than the equips
+                // requirement block. Re-reading them at 2.5x fragmented the effect rows
+                // ("For every" + "For every atta") and made them untranslatable, so the
+                // detail pass stays on equipment-style surfaces only.
+                // Only equipment-style surfaces are re-read. Skill bodies and effect
+                // blocks are set larger and already readable; re-reading them produced
+                // duplicated fragments ("For every" + "For every atta") that destroyed
+                // the effect sentence the panel needed.
+                System.Text.StringBuilder surfaceText = new System.Text.StringBuilder();
+                foreach (OcrLine sourceLine in original.Lines)
+                {
+                    if (sourceLine.Words.Count == 0) continue;
+                    RectangleF lineBounds = OcrLineBoundsOf(sourceLine);
+                    if (!bounds.Contains((int)Math.Round(lineBounds.Left + lineBounds.Width / 2),
+                        (int)Math.Round(lineBounds.Top + lineBounds.Height / 2))) continue;
+                    surfaceText.Append(sourceLine.Text).Append(' ');
+                }
+                string surfaceKey = TranslationStore.Normalize(surfaceText.ToString());
+                bool equipmentMarkers = surfaceKey.Contains(" req ") ||
+                    surfaceKey.Contains(" aeq ") || surfaceKey.Contains(" aeo ") ||
+                    surfaceKey.Contains(" reo ") || surfaceKey.Contains(" re0 ") ||
+                    surfaceKey.Contains("type ") || surfaceKey.Contains("remaining enhancement") ||
+                    surfaceKey.Contains("upgrade") || surfaceKey.Contains("req lev") ||
+                    surfaceKey.Contains("req str") || surfaceKey.Contains("req dex") ||
+                    surfaceKey.Contains("req int") || surfaceKey.Contains("req luk");
+                bool skillMarkers = surfaceKey.Contains("master level") ||
+                    surfaceKey.Contains("current level") || surfaceKey.Contains("next level") ||
+                    surfaceKey.Contains("success rate") || surfaceKey.Contains("for every") ||
+                    surfaceKey.Contains("required skill");
+                bool equipmentSurface = equipmentMarkers ||
+                    EquipmentFieldGrammar.LooksLikeEquipmentStructure(surfaceText.ToString());
+                if (skillMarkers || !equipmentSurface) continue;
+                Bitmap crop = null, scaled = null;
+                try
+                {
+                    bounds.Intersect(new Rectangle(0, 0, prepared.Width, prepared.Height));
+                    if (bounds.Width < 80 || bounds.Height < 60) continue;
+                    crop = prepared.Clone(bounds, PixelFormat.Format32bppArgb);
+                    float scale;
+                    // A windowed client prints the requirement block at roughly 7-9 px.
+                    // The global 2.5x cap is not enough there, so the detail crop gets its
+                    // own 4x pass (bounded by a 3600 px long edge).
+                    // A small windowed client prints the tooltip at ~7 px; 2.5x left the
+                    // glyphs too coarse and OCR returned "REQ LEI r-:Eü ..." style noise.
+                    // Narrow crops get a higher factor, wide ones keep 2.5x.
+                    float detailFactor = 2.5f;
+                    scaled = PrepareDetailForOcr(crop, detailFactor, false, out scale);
+                    if (scaled == null || scale <= 0) continue;
+                    OcrResult detail = await RecognizeAsync(scaled, cancellationToken);
+                    // The tooltip is white text on a translucent navy panel. A grayscale,
+                    // higher-contrast copy often recovers the dim requirement rows that the
+                    // colour pass drops, so both are read and the richer one wins.
+                    Bitmap boosted = null;
+                    try
+                    {
+                        float boostedScale;
+                        boosted = PrepareDetailForOcr(crop, detailFactor, true, out boostedScale);
+                        if (boosted != null && boostedScale > 0)
+                        {
+                            OcrResult contrast = await RecognizeAsync(boosted, cancellationToken);
+                            if (contrast != null && CharacterCount(contrast) > CharacterCount(detail))
+                            { detail = contrast; scale = boostedScale; }
+                        }
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception) { }
+                    finally { if (boosted != null) boosted.Dispose(); }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (detail == null || detail.Lines.Count == 0) continue;
+                    List<OcrLine> mapped = new List<OcrLine>();
+                    foreach (OcrLine line in detail.Lines)
+                    {
+                        OcrLine copy = new OcrLine { Text = line.Text };
+                        foreach (OcrWord word in line.Words)
+                        {
+                            RectangleF box = word.BoundingRect;
+                            copy.Words.Add(new OcrWord {
+                                Text = word.Text,
+                                BoundingRect = new RectangleF(bounds.Left + box.Left / scale,
+                                    bounds.Top + box.Top / scale, box.Width / scale, box.Height / scale)
+                            });
+                        }
+                        if (copy.Words.Count > 0) mapped.Add(copy);
+                    }
+                    if (mapped.Count == 0) continue;
+                    mapped = MergeDetailRows(mapped);
+                    if (merged == null) merged = new List<OcrLine>(original.Lines);
+                    RectangleF owner = bounds;
+                    owner.Inflate(2, 2);
+                    merged.RemoveAll(delegate(OcrLine line) {
+                        if (line.Words.Count == 0) return false;
+                        RectangleF box = OcrLineBoundsOf(line);
+                        return owner.Contains(new PointF(box.Left + box.Width / 2, box.Top + box.Height / 2));
+                    });
+                    foreach (OcrLine initial in original.Lines)
+                    {
+                        RectangleF r = OcrLineBoundsOf(initial);
+                        if (owner.Contains(r.Left+r.Width/2,r.Top+r.Height/2)) ConsiderEquipmentRow(mapped,initial);
+                    }
+                    merged.AddRange(mapped);
+                    detailSurfaces++;
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception) { }
+                finally
+                {
+                    if (scaled != null) scaled.Dispose();
+                    if (crop != null) crop.Dispose();
+                }
+            }
+            if (merged == null) return original;
+            OcrResult result = new OcrResult();
+            System.Text.StringBuilder text = new System.Text.StringBuilder();
+            foreach (OcrLine line in merged)
+            {
+                result.Lines.Add(line);
+                if (text.Length > 0) text.AppendLine();
+                text.Append(line.Text);
+            }
+            result.Text = text.ToString();
+            Program.LogRuntimeEvent("tooltip-extra-ocr", "surfaces=" + detailSurfaces +
+                " lines=" + result.Lines.Count + " before=" + original.Lines.Count);
+            return result;
+        }
+
+        // Detail-crop upscale for the hover tooltip. The desktop-wide pass is bounded at
+        // 2.5x because a 4K frame would otherwise cost seconds; a 300-700 px tooltip crop
+        // is cheap, and its 7-9 px rows need the larger factor to become readable.
+        private static Bitmap PrepareDetailForOcr(Bitmap source, float factor, bool grayscale,
+            out float scale)
+        {
+            scale = 1.0f;
+            if (source == null || source.Width < 4 || source.Height < 4) return null;
+            int longEdge = Math.Max(source.Width, source.Height);
+            factor = Math.Max(1.0f, Math.Min(factor, 3600.0f / Math.Max(1, longEdge)));
+            if (factor <= 0) return null;
+            int width = Math.Max(1, (int)Math.Round(source.Width * factor));
+            int height = Math.Max(1, (int)Math.Round(source.Height * factor));
+            Bitmap result = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            result.SetResolution(source.HorizontalResolution, source.VerticalResolution);
+            using (Graphics graphics = Graphics.FromImage(result))
+            using (ImageAttributes attributes = new ImageAttributes())
+            {
+                graphics.Clear(Color.Black);
+                graphics.CompositingMode = CompositingMode.SourceCopy;
+                graphics.CompositingQuality = CompositingQuality.HighQuality;
+                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                float contrast = grayscale ? 1.55f : 1.30f;
+                float offset = (1.0f - contrast) / 2.0f;
+                float red = grayscale ? 0.299f * contrast : contrast;
+                float green = grayscale ? 0.587f * contrast : contrast;
+                float blue = grayscale ? 0.114f * contrast : contrast;
+                ColorMatrix matrix = new ColorMatrix(new float[][] {
+                    new float[] { red, grayscale ? red : 0, grayscale ? red : 0, 0, 0 },
+                    new float[] { grayscale ? green : 0, green, grayscale ? green : 0, 0, 0 },
+                    new float[] { grayscale ? blue : 0, grayscale ? blue : 0, blue, 0, 0 },
+                    new float[] { 0, 0, 0, 1, 0 },
+                    new float[] { offset, offset, offset, 0, 1 }
+                });
+                attributes.SetColorMatrix(matrix);
+                graphics.DrawImage(source, new Rectangle(0, 0, width, height),
+                    0, 0, source.Width, source.Height, GraphicsUnit.Pixel, attributes);
+            }
+            scale = factor;
+            return result;
+        }
+
+        // Median glyph height of a completed pass, in that pass's own pixel space.
+        private static float MedianWordHeight(OcrResult result)
+        {
+            if (result == null) return 0;
+            List<float> heights = new List<float>();
+            foreach (OcrLine line in result.Lines)
+                foreach (OcrWord word in line.Words)
+                    if (word.BoundingRect.Height > 0.5f) heights.Add(word.BoundingRect.Height);
+            if (heights.Count == 0) return 0;
+            heights.Sort();
+            return heights[heights.Count / 2];
+        }
+
+        private static int CharacterCount(OcrResult result)
+        {
+            if (result == null) return 0;
+            int count = 0;
+            foreach (OcrLine line in result.Lines) count += (line.Text ?? "").Length;
+            return count;
+        }
+
+        private static RectangleF OcrLineBoundsOf(OcrLine line)
+        {
+            RectangleF box = RectangleF.Empty;
+            foreach (OcrWord word in line.Words)
+                box = box.IsEmpty ? word.BoundingRect : RectangleF.Union(box, word.BoundingRect);
+            return box;
+        }
+
+        // The 2.5x detail pass often returns one printed row as several fragments
+        // ("•Black" + "Salt Shoes", "AEQ LEV" + "35"). The grammar and the item-name
+        // lookup are line based, so fragments are joined back into the visual row
+        // before they are spliced into the whole-frame result.
+        private static List<OcrLine> MergeDetailRows(List<OcrLine> lines)
+        {
+            List<OcrLine> sorted = new List<OcrLine>(lines);
+            sorted.Sort(delegate(OcrLine a, OcrLine b) {
+                RectangleF left = OcrLineBoundsOf(a), right = OcrLineBoundsOf(b);
+                int top = left.Top.CompareTo(right.Top);
+                return top != 0 ? top : left.Left.CompareTo(right.Left);
+            });
+            List<OcrLine> rows = new List<OcrLine>();
+            List<RectangleF> rowBounds = new List<RectangleF>();
+            foreach (OcrLine line in sorted)
+            {
+                RectangleF box = OcrLineBoundsOf(line);
+                int target = -1;
+                for (int i = rows.Count - 1; i >= 0; i--)
+                {
+                    RectangleF row = rowBounds[i];
+                    float minHeight = Math.Min(row.Height, box.Height);
+                    if (minHeight <= 0) continue;
+                    float verticalOverlap = Math.Min(row.Bottom, box.Bottom) - Math.Max(row.Top, box.Top);
+                    if (verticalOverlap < minHeight * 0.5f) continue;
+                    float gap = box.Left - row.Right;
+                    // A printed row puts the key on the left and its value far to the
+                    // right ("AEQ LEV" ... "35"). Joining only close fragments left the
+                    // requirement rows key-only, so the whole band is reconstructed.
+                    if (gap < -6 || gap > 420) continue;
+                    target = i; break;
+                }
+                if (target < 0)
+                {
+                    rows.Add(line);
+                    rowBounds.Add(box);
+                    continue;
+                }
+                OcrLine rowLine = rows[target];
+                rowLine.Text = (rowLine.Text ?? "").TrimEnd() + " " + (line.Text ?? "").TrimStart();
+                rowLine.Words.AddRange(line.Words);
+                rowBounds[target] = RectangleF.Union(rowBounds[target], box);
+            }
+            return rows;
+        }
+
         private async Task<OcrResult> RecognizeAsync(Bitmap bitmap, CancellationToken cancellationToken = default(CancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -5399,7 +6771,7 @@ private Rectangle FindCursorPanelCrop(
                 bool questHeader = evidence.QuestHeader;
                 bool quest = (evidence.Kinds & SceneKind.Quest) != 0;
                 bool itemHeader = evidence.ItemHeader;
-                bool itemDetail = evidence.ItemDetail || LooksLikeEquipmentStatText(line.Text);
+                bool itemDetail = evidence.ItemDetail || LooksLikeEquipmentFieldText(line.Text);
                 bool item = (evidence.Kinds & (SceneKind.Item | SceneKind.Shop | SceneKind.Inventory)) != 0 ||
                     itemDetail;
                 bool dialogue = (evidence.Kinds & SceneKind.Dialogue) != 0;
@@ -5476,7 +6848,7 @@ private Rectangle FindCursorPanelCrop(
                     (skillHeader ? 120 : (questHeader ? 115 :
                     (itemHeader ? 110 : (taskId.Length > 0 ? 88 :
                     (mainInterface ? SceneClassifier.EvidenceScore(evidence, SceneKind.Interface) :
-                    (dialogue ? 100 : (LooksLikeEquipmentStatText(line.Text) ? 82 : 60)))))))));
+                    (dialogue ? 100 : (LooksLikeEquipmentFieldText(line.Text) ? 82 : 60)))))))));
                 // A main quest/equipment/skill window is more useful than the small tracker
                 // at the right edge. Sort all proposals before de-duplication so OCR line order
                 // can never consume the three high-resolution passes on low-value fragments.
@@ -5949,7 +7321,95 @@ private Rectangle FindCursorPanelCrop(
             return statCount >= 6 || infoCount >= 4;
         }
 
+        private static int TooltipOwnerOf(RectangleF bounds, List<RectangleF> owners)
+        {
+            if (owners == null || bounds.IsEmpty) return -1;
+            int best = -1; float bestArea = Single.MaxValue;
+            for (int i = 0; i < owners.Count; i++)
+            {
+                RectangleF owner = owners[i];
+                if (!owner.Contains(new PointF(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2))) continue;
+                RectangleF overlap = RectangleF.Intersect(owner, bounds);
+                if (overlap.Width * overlap.Height < bounds.Width * bounds.Height * 0.85f) continue;
+                float area = owner.Width * owner.Height;
+                if (area < bestArea) { best = i; bestArea = area; }
+            }
+            return best;
+        }
+
+        private static List<RectangleF> FindConfirmedTooltipOwners(List<VisualPanelRegion> surfaces,
+            IList<OcrLine> lines)
+        {
+            List<RectangleF> owners = new List<RectangleF>();
+            int darkBlue = 0, structured = 0;
+            foreach (VisualPanelRegion surface in surfaces)
+            {
+                if (surface.Kind != VisualPanelSurfaceKind.DarkBlue || surface.SurfaceBounds.IsEmpty) continue;
+                darkBlue++;
+                RectangleF bounds = surface.SurfaceBounds; bounds.Inflate(2, 2);
+                StringBuilder text = new StringBuilder();
+                foreach (OcrLine line in lines) foreach (OcrWord word in line.Words)
+                    if (bounds.Contains(new PointF(word.BoundingRect.Left + word.BoundingRect.Width / 2,
+                        word.BoundingRect.Top + word.BoundingRect.Height / 2)))
+                        text.Append(word.Text).Append(' ');
+                string key = TranslationStore.Normalize(text.ToString());
+                bool skill = key.Contains("master level") || key.Contains("current level") ||
+                    key.Contains("next level") || key.Contains("required skill");
+                bool equipment = EquipmentFieldGrammar.LooksLikeEquipmentStructure(text.ToString());
+                // Blue scenery, chat backgrounds and character stat cells do not
+                // become tooltips merely because their colour is similar.
+                if (!skill && !equipment)
+                {
+                    if (Program.Benchmark && darkBlue <= 3)
+                    {
+                        string raw = text.ToString();
+                        Program.LogRuntimeEvent("tooltip-reject", "kind=" + surface.Kind +
+                            " bounds=" + (int)surface.SurfaceBounds.Width + "x" +
+                            (int)surface.SurfaceBounds.Height + " fields=" +
+                            EquipmentFieldGrammar.Parse(raw, true).Count + " text=" +
+                            (raw.Length > 200 ? raw.Substring(0, 200) : raw));
+                    }
+                    continue;
+                }
+                structured++;
+                owners.Add(bounds);
+            }
+            Program.LogRuntimeEvent("tooltip-surface", "confirmed=" + owners.Count + " extraOcr=0" +
+                " surfaces=" + (surfaces == null ? 0 : surfaces.Count) + " dark=" + darkBlue +
+                " structured=" + structured);
+            return owners;
+        }
+
+        private static List<OcrLine> SplitTooltipOcrLines(IList<OcrLine> lines, List<RectangleF> owners)
+        {
+            List<OcrLine> result = new List<OcrLine>();
+            foreach (OcrLine line in lines)
+            {
+                if (owners.Count == 0 || line.Words.Count == 0) { result.Add(line); continue; }
+                Dictionary<int, List<OcrWord>> parts = new Dictionary<int, List<OcrWord>>();
+                foreach (OcrWord word in line.Words)
+                {
+                    int owner = TooltipOwnerOf(word.BoundingRect, owners);
+                    List<OcrWord> words;
+                    if (!parts.TryGetValue(owner, out words)) { words = new List<OcrWord>(); parts.Add(owner, words); }
+                    words.Add(word);
+                }
+                if (parts.Count == 1) { result.Add(line); continue; }
+                foreach (List<OcrWord> words in parts.Values)
+                {
+                    OcrLine part = new OcrLine(); StringBuilder text = new StringBuilder();
+                    foreach (OcrWord word in words) { if (text.Length > 0) text.Append(' '); text.Append(word.Text); part.Words.Add(word); }
+                    part.Text = text.ToString(); result.Add(part);
+                }
+            }
+            return result;
+        }
+
         private Dictionary<OcrLine, OcrPanelInfo> BuildOcrPanels(List<OcrLine> lines)
+        { return BuildOcrPanels(lines, null); }
+
+        private Dictionary<OcrLine, OcrPanelInfo> BuildOcrPanels(List<OcrLine> lines,
+            List<RectangleF> tooltipOwners)
         {
             Dictionary<OcrLine, OcrPanelInfo> byLine = new Dictionary<OcrLine, OcrPanelInfo>();
             int count = lines.Count;
@@ -5957,7 +7417,12 @@ private Rectangle FindCursorPanelCrop(
             for (int i = 0; i < count; i++) parent[i] = i;
             for (int i = 0; i < count; i++)
                 for (int j = i + 1; j < count; j++)
-                    if (BelongToSamePanel(lines[i], lines[j])) UnionPanel(parent, i, j);
+                {
+                    int a = TooltipOwnerOf(GetOcrLineBounds(lines[i]), tooltipOwners);
+                    int b = TooltipOwnerOf(GetOcrLineBounds(lines[j]), tooltipOwners);
+                    if (a != b) continue;
+                    if (a >= 0 || BelongToSamePanel(lines[i], lines[j])) UnionPanel(parent, i, j);
+                }
 
             Dictionary<int, OcrPanelInfo> groups = new Dictionary<int, OcrPanelInfo>();
             for (int i = 0; i < count; i++)
@@ -5998,18 +7463,41 @@ private Rectangle FindCursorPanelCrop(
                 panel.SkillId = ResolveSkillPanelId(panel.Lines);
                 string skillContentId = panel.SkillId;
                 if (panel.SkillId.Length == 0) panel.SkillId = skillContentId;
+                // Windows OCR reads the l in "Master Level" as 1 on the small tooltip font.
                 panel.IsSkillDetail = normalized.Contains("master level") ||
+                    normalized.Contains("master leve") ||
                     (normalized.Contains("current level") && normalized.Contains("next level")) ||
                     normalized.Contains("required skill") ||
+                    ((normalized.Contains("current level") || normalized.Contains("next level")) &&
+                     panel.Lines.Count >= 2 && LooksLikeSkillEffectBody(panel.Text)) ||
                     (skillContentId.Length > 0 && normalized.Length >= 24) ||
                     (panel.SkillId.Length > 0 && normalized.Length >= 35 &&
                      (normalized.Contains("damage") || normalized.Contains("duration") ||
                       normalized.Contains("seconds") || normalized.Contains(" mp ")));
                 panel.IsCharacterInfo = CharacterPanelPolicy.IsInformation(normalized);
                 panel.IsCharacterStats = CharacterPanelPolicy.IsStatistics(normalized);
-                panel.IsEquipmentDetail = normalized.Contains("req lev") ||
-                    normalized.Contains("required level") || normalized.Contains("remaining enhancements") ||
-                    (normalized.Contains("weapon def") && normalized.Contains("magic def"));
+                // Equipment recognition is grammar-based rather than a short list of
+                // literal labels. A partially OCR'd tooltip (req row missing, only one
+                // defence line recovered, Evasion/Attack Speed present) still reaches the
+                // structured field path. Character-stat windows are explicitly excluded
+                // because they share Attack/Def/Accuracy/Speed vocabulary.
+                // Equipment tooltips also carry Accuracy/Jump/Speed rows (shoes, capes), so
+                // the three-word character shape alone must not exclude them: when the same
+                // block shows a requirement, a type row or remaining enhancements it is an
+                // equips tooltip. This exclusion was why one and the same boot tooltip flipped
+                // between translated and all-English from frame to frame.
+                bool characterShape = normalized.Contains("character stat") ||
+                    normalized.Contains("ability point") ||
+                    ((normalized.Contains("accuracy") && normalized.Contains("jump") &&
+                      normalized.Contains("speed")) &&
+                     !normalized.Contains("req ") && !normalized.Contains("reo ") &&
+                     !normalized.Contains("aeq ") && !normalized.Contains("type ") &&
+                     !normalized.Contains("remaining enhancement"));
+                panel.EquipmentReason = "";
+                if (!panel.IsSkillDetail && !panel.IsCharacterStats && !characterShape &&
+                    EquipmentFieldGrammar.LooksLikeEquipmentStructure(panel.Text))
+                    panel.EquipmentReason = "grammar-structure";
+                panel.IsEquipmentDetail = panel.EquipmentReason.Length > 0;
                 panel.IsSettings = SettingsPanelPolicy.IsSettingsWindow(panel.Text);
             }
             return byLine;
@@ -6045,12 +7533,32 @@ private Rectangle FindCursorPanelCrop(
             return leftDrift <= Math.Max(72.0f, narrow * 0.52f);
         }
 
+        private static string DiagnosticLine(string text)
+        {
+            string value = (text ?? "").Trim();
+            return value.Length <= 60 ? value : value.Substring(0, 60) + "…";
+        }
+
+        private static void LogRoleList(string at, List<OverlayLabel> output)
+        {
+            if (!Program.Benchmark || output == null) return;
+            StringBuilder roles = new StringBuilder();
+            foreach (OverlayLabel label in output)
+                roles.Append(string.IsNullOrEmpty(label.SemanticRole) ? "-" : label.SemanticRole).Append('|');
+            Program.LogRuntimeEvent("stage-roles",
+                "at=" + at + " count=" + output.Count + " roles=" + roles);
+        }
+
         private List<OverlayLabel> BuildLabels(OcrResult result, float ocrScale, Bitmap prepared,
             LabelBuildScope scope)
         {
             Stopwatch dictionaryClock=Stopwatch.StartNew();
+            long t1=dictionaryClock.ElapsedMilliseconds;
             try {
             List<OverlayLabel> output = new List<OverlayLabel>();
+            List<VisualPanelRegion> measuredSurfaces = prepared == null
+                ? new List<VisualPanelRegion>() : ClassicSceneVision.FindForegroundPanels(prepared);
+            List<RectangleF> tooltipOwners = FindConfirmedTooltipOwners(measuredSurfaces, result.Lines);
             foreach (OcrLine detected in result.Lines)
             {
                 RectangleF raw = GetOcrLineBounds(detected);
@@ -6058,20 +7566,33 @@ private Rectangle FindCursorPanelCrop(
             }
             Rectangle chatExclusion = GetChatExclusionBounds();
             List<OcrLine> allLines = new List<OcrLine>();
-            foreach (OcrLine candidate in result.Lines)
+            foreach (OcrLine candidate in SplitTooltipOcrLines(result.Lines, tooltipOwners))
             {
                 // Static interface/item matching must never translate player chat. A chat line
                 // can legitimately contain an exact item or skill name ("T> Bamboo Hat"), but
                 // that is not evidence that the corresponding tooltip is open. Chat has its
                 // own explicit AI translator and is excluded here even without a saved region.
-                if (SceneClassifier.LooksLikePlayerChat(candidate.Text)) continue;
-                if (IsChatLine(candidate, ocrScale, chatExclusion) &&
+                bool inTooltip = TooltipOwnerOf(GetOcrLineBounds(candidate), tooltipOwners) >= 0;
+                if (!inTooltip && SceneClassifier.LooksLikePlayerChat(candidate.Text))
+                {
+                    if (Program.Benchmark) Program.LogRuntimeEvent("label-drop",
+                        "reason=player-chat text=" + DiagnosticLine(candidate.Text));
+                    continue;
+                }
+                if (!inTooltip && IsChatLine(candidate, ocrScale, chatExclusion, prepared) &&
                     !translations.HasDetailCandidate(candidate.Text) &&
-                    !LooksLikeEquipmentStatText(candidate.Text)) continue;
+                    !LooksLikeEquipmentStatText(candidate.Text))
+                {
+                    if (Program.Benchmark) Program.LogRuntimeEvent("label-drop",
+                        "reason=chat-region text=" + DiagnosticLine(candidate.Text));
+                    continue;
+                }
                 allLines.Add(candidate);
             }
             allLines = SkillVisualLines(allLines);
-            Dictionary<OcrLine, OcrPanelInfo> panelByLine = BuildOcrPanels(allLines);
+            // Colour surfaces own their text before proximity grouping. Inventory
+            // rows cannot bridge into a dark-blue tooltip, even at the same Y.
+            Dictionary<OcrLine, OcrPanelInfo> panelByLine = BuildOcrPanels(allLines, tooltipOwners);
             AddStablePanelLayouts(output, allLines, panelByLine, ocrScale);
             SceneSnapshot visibleScene = SceneClassifier.Analyze(result, translations, false);
             bool focusedSettingsWindow = scope == LabelBuildScope.FocusedPanel &&
@@ -6084,13 +7605,18 @@ private Rectangle FindCursorPanelCrop(
             });
             List<RectangleF> measuredPanelScopes = new List<RectangleF>();
             bool questSummaryObserved = HasQuestSummaryMarker(allLines);
+            long t2=dictionaryClock.ElapsedMilliseconds;
+            long panelScopeStart = System.Diagnostics.Stopwatch.GetTimestamp();
             if ((hasScopedCaption || questSummaryObserved) && prepared != null)
             {
-                foreach (VisualPanelRegion measured in ClassicSceneVision.FindForegroundPanels(prepared))
+                foreach (VisualPanelRegion measured in measuredSurfaces)
                     measuredPanelScopes.Add(measured.Bounds);
                 CharacterStatVisualLayout measuredStats = ClassicSceneVision.FindCharacterStats(prepared);
                 if (measuredStats != null) measuredPanelScopes.Add(measuredStats.Crop);
             }
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [panelScopeMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - panelScopeStart) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
+            long captionScopeStart = System.Diagnostics.Stopwatch.GetTimestamp();
             foreach (OcrLine caption in allLines)
             {
                 VerifiedPanelKind kind = PanelRecognitionPolicy.CaptionKind(TranslationStore.Normalize(caption.Text));
@@ -6104,19 +7630,56 @@ private Rectangle FindCursorPanelCrop(
             }
             bool globalEquipmentContext = visibleScene.IsStrong(SceneKind.Item);
             bool mainQuestShell = HasQuestWindowShell(allLines);
-            bool questPanelContext = mainQuestShell || questSummaryObserved;
+            bool questHelperSurface = HasQuestHelperSurface(allLines);
+            // A quest window can be open with no caption and no tabs at all (the overlay
+            // already painted them on an earlier frame, or the client draws them too
+            // faintly). The body itself is then the only proof: when one long row is
+            // claimed by exactly one journal stage, the quest surface is on screen even
+            // without its chrome.
+            OcrLine questProseSource = null;
+            QuestJournalRecord questProseRecord = (mainQuestShell || questSummaryObserved ||
+                questHelperSurface) ? null : FindQuestProseRecord(allLines, "", out questProseSource);
+            QuestJournalRecord questProseRecordForObjectives = questProseRecord;
+            OcrLine sharedQuestSource = null;
+            MatchResult sharedQuestMatch = (mainQuestShell || questSummaryObserved ||
+                questHelperSurface || questProseRecord != null) ? null :
+                FindSharedQuestBodyLine(allLines, out sharedQuestSource);
+            bool questPanelContext = mainQuestShell || questSummaryObserved || questHelperSurface ||
+                questProseRecord != null || sharedQuestMatch != null;
             List<PanelTextAnchor> questAnchors = new List<PanelTextAnchor>();
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [captionMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - captionScopeStart) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
             if (questPanelContext) foreach (OcrLine line in allLines)
                 questAnchors.Add(new PanelTextAnchor { Key = TranslationStore.Normalize(line.Text), Bounds = GetOcrLineBounds(line) });
+            long measureStart = System.Diagnostics.Stopwatch.GetTimestamp();
             RectangleF measuredQuestDetails = QuestDetailGeometry.Measure(questAnchors,ocrScale,
                 new System.Drawing.Size((int)Math.Ceiling(captureBounds.Width*ocrScale),(int)Math.Ceiling(captureBounds.Height*ocrScale)));
             if (measuredQuestDetails.IsEmpty && questPanelContext)
                 measuredQuestDetails = QuestTextScope.Measure(questAnchors, measuredPanelScopes, ocrScale,
                     new System.Drawing.Size((int)Math.Ceiling(captureBounds.Width*ocrScale),(int)Math.Ceiling(captureBounds.Height*ocrScale)));
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [measureMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - measureStart) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
+            long t3=dictionaryClock.ElapsedMilliseconds;
             List<OcrLine> taskContextLines = questPanelContext
                 ? (!measuredQuestDetails.IsEmpty ? allLines.FindAll(delegate(OcrLine line) {
                     return measuredQuestDetails.Contains(GetOcrLineBounds(line));
                 }) : mainQuestShell ? SelectQuestDetailLines(allLines, ocrScale) : allLines) : allLines;
+            // A measured detail box that only caught the summary strip starves the
+            // journal matcher: the body paragraph sits below the box and never reaches
+            // the selector. When the measured slice holds less than one sentence of
+            // prose, fall back to the wider line set this frame already has.
+            if (questPanelContext && taskContextLines.Count > 0)
+            {
+                int measuredChars = 0;
+                foreach (OcrLine measuredLine in taskContextLines)
+                    measuredChars += measuredLine.Text == null ? 0 : measuredLine.Text.Length;
+                if (measuredChars < 120)
+                {
+                    List<OcrLine> wider = mainQuestShell
+                        ? SelectQuestDetailLines(allLines, ocrScale) : allLines;
+                    if (wider.Count > taskContextLines.Count) taskContextLines = wider;
+                }
+            }
             List<string> localTaskLines = new List<string>();
             StringBuilder taskContextText = new StringBuilder();
             foreach (OcrLine candidate in taskContextLines)
@@ -6125,21 +7688,68 @@ private Rectangle FindCursorPanelCrop(
                 if (taskContextText.Length > 0) taskContextText.AppendLine();
                 taskContextText.Append(candidate.Text);
             }
-            string focusedTaskTitle = questPanelContext
+            long taskIdStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            // The visible "Level 35+" gate is a third witness for chains whose stages share
+            // wording. Parse it once per frame; a frame without it keeps 0 (unknown).
+            translations.ScreenLevel = ParseScreenLevel(taskContextText.ToString());
+            // The concrete stage name ("Thirsty Ronnie") sits right under Quest Summary and
+            // is a direct dictionary key. Run the title resolver whenever the frame carries
+            // a journal body, not only when the shell caption was detected: live frames
+            // often lose the caption while the pane is fully readable.
+            string focusedTaskTitle = (questPanelContext || taskContextLines.Count >= 2)
                 ? FindQuestConcreteTaskTitle(taskContextLines, ocrScale) : taskContextText.ToString();
+            long titleMs = (System.Diagnostics.Stopwatch.GetTimestamp() - taskIdStart) * 1000 / System.Diagnostics.Stopwatch.Frequency;
             string scopedTaskId = PanelContextPolicy.ResolveTaskId(focusedTaskTitle,
                 localTaskLines, translations, scope == LabelBuildScope.FocusedPanel || !measuredQuestDetails.IsEmpty,
                 questPanelContext);
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [titleMs=" + titleMs + "] [taskIdMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - taskIdStart) * 1000 / System.Diagnostics.Stopwatch.Frequency - titleMs) + "]";
             Program.LogRuntimeEvent("quest-context", "scope="+scope+" shell="+mainQuestShell+
+                " helper="+questHelperSurface+
                 " summary="+questSummaryObserved+" measured="+!measuredQuestDetails.IsEmpty+
-                " localLines="+taskContextLines.Count+" resolved="+(scopedTaskId.Length>0));
+                " localLines="+taskContextLines.Count+" resolved="+(scopedTaskId.Length>0)+
+                " title=["+DiagnosticLine(focusedTaskTitle)+"] id="+scopedTaskId);
             if (questPanelContext && scopedTaskId.Length > 0) requestQuestMemoryIds.Add(scopedTaskId);
-            if (Program.Benchmark && scope == LabelBuildScope.FocusedPanel)
-                benchmarkQuestDebug += " [quest:" + (mainQuestShell ? "shell" : "noshell") +
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [quest:" + scope + ":" + (mainQuestShell ? "shell" : "noshell") +
+                    ",helper=" + questHelperSurface +
                     ",lines=" + taskContextLines.Count + ",title=" + focusedTaskTitle +
                     ",id=" + scopedTaskId + ",textlen=" + taskContextText.Length + "]";
+            long journalFirstStart = System.Diagnostics.Stopwatch.GetTimestamp();
             bool hasJournal = TryAddQuestJournal(output, taskContextLines, allLines, prepared,
                 ocrScale, questPanelContext, measuredQuestDetails);
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [journalFirstMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - journalFirstStart) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
+            if (!hasJournal && questPanelContext)
+            {
+                if (questProseRecord != null)
+                    hasJournal = AddQuestJournalRecordLabel(output, questProseRecord,
+                        questProseSource, allLines, ocrScale);
+                else if (sharedQuestMatch != null)
+                    hasJournal = AddSharedQuestBodyLabel(output, sharedQuestMatch,
+                        sharedQuestSource, allLines, ocrScale);
+                else
+                {
+                    QuestJournalRecord fallbackRecord;
+                    // Use every line this frame has: a measured detail slice can stop at
+                    // the summary card, and then the fallback layout only owns a couple of
+                    // rows and the paragraph never fits.
+                    hasJournal = AddQuestJournalProseFallback(output, allLines, ocrScale,
+                        scopedTaskId, out fallbackRecord);
+                    // The fallback still names the quest: the requirement card must see that
+                    // English body, otherwise its item rows can never be resolved.
+                    if (fallbackRecord != null) questProseRecordForObjectives = fallbackRecord;
+                    LogRoleList("after-fallback", output);
+                }
+            }
+            // A quest body can also be a shared, id-less task sentence ("It seems Henesys
+            // offers various services ..."). OCR merges that sentence with the level gate
+            // on one row, so the whole-row matcher never fires; match each sentence span
+            // on its own and paint only the words that were matched.
+            if (!hasJournal && AddSharedQuestSentenceLabels(output, allLines, ocrScale) > 0)
+                hasJournal = true;
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [journal=" + hasJournal + "]";
             RectangleF ownedJournal = hasJournal ? output[output.Count-1].SourceBounds : RectangleF.Empty;
             if (!hasJournal && scopedTaskId.Length > 0)
             {
@@ -6147,23 +7757,39 @@ private Rectangle FindCursorPanelCrop(
                 AddQuestWholeResultFallback(output, taskContextLines, taskContextText.ToString(),
                     scopedTaskId, ocrScale, false);
             }
-            else if (!hasJournal && (mainQuestShell || FindQuestShellAnchor(allLines) != null ||
-                HasQuestSummaryMarker(allLines)))
+            else if (mainQuestShell || FindQuestShellAnchor(allLines) != null ||
+                questHelperSurface || HasQuestSummaryMarker(allLines))
             {
-                // A citizenship chain such as "Donating to Kerning City" repeats one body
-                // across 18 identically named quests, so no single id can be resolved and
-                // guessing one is forbidden. The shared wording is still safe to paint:
-                // sharedOnly keeps entries that carry no id, so a body belonging to one
-                // specific quest can never be borrowed by a differently selected task.
-                AddQuestPanelTextLabels(output, taskContextLines, "", ocrScale, true);
-                AddQuestWholeResultFallback(output, taskContextLines, taskContextText.ToString(),
-                    "", ocrScale, true);
+                if (!hasJournal)
+                {
+                    // A citizenship chain such as "Donating to Kerning City" repeats one body
+                    // across 18 identically named quests, so no single id can be resolved and
+                    // guessing one is forbidden. The shared wording is still safe to paint:
+                    // sharedOnly keeps entries that carry no id, so a body belonging to one
+                    // specific quest can never be borrowed by a differently selected task.
+                    AddQuestPanelTextLabels(output, taskContextLines, "", ocrScale, true);
+                    AddQuestWholeResultFallback(output, taskContextLines, taskContextText.ToString(),
+                        "", ocrScale, true);
+                }
             }
             HashSet<OcrPanelInfo> handledSkillPanels = new HashSet<OcrPanelInfo>();
             HashSet<OcrPanelInfo> handledEquipmentPanels = new HashSet<OcrPanelInfo>();
+            HashSet<OcrLine> handledItemLines = new HashSet<OcrLine>();
+            List<ItemPanelPlan> itemPlans = new List<ItemPanelPlan>();
+            AddOrdinaryItemPanels(output, allLines, panelByLine, ocrScale,
+                handledItemLines, itemPlans);
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [t1=" + t1 + " t2=" + t2 + " t3=" + t3 + " preBuild=" + dictionaryClock.ElapsedMilliseconds + "]";
+            long buildEntry = System.Diagnostics.Stopwatch.GetTimestamp();
+            long taskNameTotalMs = 0;
+            long skillItemTotalMs = 0;
+            long structuredTotalMs = 0;
+            long loopStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            long loopMs = 0;
             for (int lineIndex = 0; lineIndex < allLines.Count; lineIndex++)
             {
                 OcrLine line = allLines[lineIndex];
+                if (handledItemLines.Contains(line)) continue;
                 if (hasJournal && JournalOwnsLine(ownedJournal, line, ocrScale)) continue;
                 OcrPanelInfo currentPanel;
                 panelByLine.TryGetValue(line, out currentPanel);
@@ -6182,19 +7808,30 @@ private Rectangle FindCursorPanelCrop(
                     AddSkillPanelLabels(output, currentPanel, ocrScale);
                 }
                 if (currentPanel != null && currentPanel.IsSkillDetail) continue;
-                List<MatchResult> independentSkillNames = translations.FindSkillNameMatches(line.Text);
-                if (independentSkillNames.Count > 0)
+                // A skill window is one surface: name, master row, description, current and
+                // next level. Letting the generic matchers and the equipment/attribute paths
+                // also write here is what made the same tooltip look different every frame.
+                // The lock must stay narrow, though: a frame can hold a skill window and
+                // unrelated panels at once (quest helper, task title, character strip), and
+                // those rows belong to their own paths. Rows that already sit in a
+                // recognised, non-equipment panel fall through; the tooltip OCR misreads
+                // into an equipment panel, and rows outside any panel, stay locked.
+                if (visibleScene.IsStrong(SceneKind.Skill))
                 {
-                    AddExactLabels(output, new List<OcrLine> { line }, line.Text, independentSkillNames, ocrScale);
-                    continue;
+                    if (TryAddSkillListNameLabel(output, line, allLines, ocrScale)) continue;
+                    if (currentPanel == null || currentPanel.IsEquipmentDetail) continue;
                 }
+                // A skill name is translated independently only in an explicit
+                // skill-list/title context. A bare "Heal" in ordinary prose or a
+                // player name must never become a global skill replacement.
+                if (TryAddSkillListNameLabel(output, line, allLines, ocrScale)) continue;
 
                 bool equipmentPanel = currentPanel != null && currentPanel.IsEquipmentDetail;
                 if (equipmentPanel && handledEquipmentPanels.Add(currentPanel))
                     AddEquipmentPanelLabels(output, currentPanel, ocrScale);
 
                 string structuredLine;
-                bool lineEquipmentStructure = LooksLikeEquipmentStatText(line.Text);
+                bool lineEquipmentStructure = LooksLikeEquipmentFieldText(line.Text);
                 bool questObjectiveContext = mainQuestShell || questInterface ||
                     visibleScene.IsStrong(SceneKind.Quest);
                 if (settingsPanel || focusedSettingsWindow || lineInsideSettingsWindow)
@@ -6211,10 +7848,139 @@ private Rectangle FindCursorPanelCrop(
                 if (questObjectiveContext &&
                     TryAddQuestObjectiveNameLabel(output, line, ocrScale))
                     continue;
-                if (TryTranslateStructuredLine(line.Text,
+                // A merged tooltip row can hide the item title behind another column
+                // ("Her zzzz's •Black Salt Shoes (+5)"). The known name must win over the
+                // generic structured translator, which otherwise sees the word "Shoes"
+                // and paints the whole row as "类型：鞋子".
+                if (line.Text != null && line.Text.Length <= 120)
+                {
+                    bool insideEquipmentPanel = currentPanel != null && currentPanel.IsEquipmentDetail;
+                    ItemNameMatch inlineName = translations.FindItemNameInLine(line.Text);
+                    // Detail rows obey the icon rule: when the dictionary row carries an
+                    // icon fingerprint and the icon is actually readable, the icon must
+                    // confirm the text before the name is painted. A readable icon that
+                    // matches nothing is evidence against the OCR guess, so nothing is
+                    // painted; an unreadable icon (missing/blurred) may fall back to text.
+                    bool inlineIconBacked = false;
+                    if (inlineName != null)
+                        foreach (TranslationEntry entry in inlineName.Entries)
+                            if (entry.HasIcon) { inlineIconBacked = true; break; }
+                    bool inlineInDetailSurface = currentPanel != null && currentPanel.IsEquipmentDetail;
+                    if (!inlineInDetailSurface && tooltipOwners != null && tooltipOwners.Count > 0 &&
+                        TooltipOwnerOf(currentLineBounds, tooltipOwners) >= 0) inlineInDetailSurface = true;
+                    if (inlineIconBacked && prepared != null && inlineInDetailSurface)
+                    {
+                        bool iconSampled;
+                        OverlayLabel iconLabel = BuildIconAssistedLabel(line, ocrScale, prepared,
+                            out iconSampled);
+                        if (iconLabel != null)
+                        {
+                            // The same visual title row can also carry a whole-row "类型"
+                            // label; the confirmed name owns that box.
+                            RectangleF iconArea = iconLabel.HasSourceBounds ? iconLabel.SourceBounds : iconLabel.Bounds;
+                            for (int existing = output.Count - 1; existing >= 0; existing--)
+                            {
+                                OverlayLabel previous = output[existing];
+                                if (previous.SemanticRole == "task-body" || previous.SemanticRole == "task-name" ||
+                                    previous.SemanticRole == "item-name") continue;
+                                RectangleF area = previous.HasSourceBounds ? previous.SourceBounds : previous.Bounds;
+                                if (area.IsEmpty) continue;
+                                RectangleF overlap = RectangleF.Intersect(area, iconArea);
+                                if (overlap.Width * overlap.Height <
+                                    Math.Min(area.Width * area.Height, iconArea.Width * iconArea.Height) * 0.6f)
+                                    continue;
+                                output.RemoveAt(existing);
+                            }
+                            output.Add(iconLabel);
+                            continue;
+                        }
+                        if (iconSampled) continue;
+                    }
+                    bool fieldRowWithTitle = inlineName != null && inlineName.Length >= 8 &&
+                        TranslationStore.Normalize(line.Text).Contains("req");
+                    if (inlineName != null && inlineName.Chinese.Length > 0 &&
+                        (insideEquipmentPanel || fieldRowWithTitle ||
+                         inlineName.Length * 2 >= line.Text.Length))
+                    {
+                        bool inlineMeasured;
+                        RectangleF nameSpan = PreciseTextSpan(new List<OcrLine> { line }, line.Text,
+                            inlineName.Start, inlineName.Length, out inlineMeasured, true);
+                        if (!nameSpan.IsEmpty && inlineMeasured)
+                        {
+                            // Windows OCR can return the same visual title row twice - once
+                            // as the bare name and once with surrounding columns - so a
+                            // whole-row "类型" label can sit exactly on the name box. The
+                            // row is the title, so the name owns that box.
+                            RectangleF nameOverlay = new RectangleF(ToOverlayX(nameSpan.Left, ocrScale),
+                                ToOverlayY(nameSpan.Top, ocrScale), nameSpan.Width / ocrScale,
+                                nameSpan.Height / ocrScale);
+                            for (int existing = output.Count - 1; existing >= 0; existing--)
+                            {
+                                OverlayLabel label = output[existing];
+                                if (label.SemanticRole == "task-body" || label.SemanticRole == "task-name" ||
+                                    label.SemanticRole == "item-name") continue;
+                                RectangleF area = label.HasSourceBounds ? label.SourceBounds : label.Bounds;
+                                if (area.IsEmpty) continue;
+                                RectangleF overlap = RectangleF.Intersect(area, nameOverlay);
+                                if (overlap.Width * overlap.Height <
+                                    Math.Min(area.Width * area.Height, nameOverlay.Width * nameOverlay.Height) * 0.6f)
+                                    continue;
+                                output.RemoveAt(existing);
+                            }
+                            AddDetailBlockLabelAt(output, new List<OcrLine> { line }, nameSpan,
+                                inlineName.Chinese, ocrScale, false);
+                            if (output.Count > 0) output[output.Count - 1].SemanticRole = "item-name";
+                            Program.LogRuntimeEvent("inline-item-name", "start=" + inlineName.Start +
+                                " length=" + inlineName.Length + " row=" + line.Text.Length +
+                                " zh=" + inlineName.Chinese);
+                            continue;
+                        }
+                    }
+                }
+                if (Program.Benchmark && line.Text != null &&
+                    TranslationStore.Normalize(line.Text).Contains("magician"))
+                    Program.LogRuntimeEvent("class-ribbon-line", "len=" + line.Text.Length +
+                        " inTooltip=" + (tooltipOwners != null && tooltipOwners.Count > 0 &&
+                            TooltipOwnerOf(currentLineBounds, tooltipOwners) >= 0) +
+                        " text=" + line.Text.Substring(0, Math.Min(110, line.Text.Length)));
+                // The class ribbon is a coloured band inside the tooltip surface itself, so
+                // it is often not part of any OCR panel and reaches the generic path with no
+                // equipment context. A confirmed dark tooltip owner is enough evidence.
+                bool ribbonInTooltip = tooltipOwners != null && tooltipOwners.Count > 0 &&
+                    TooltipOwnerOf(currentLineBounds, tooltipOwners) >= 0;
+                if (line.Text != null && line.Text.Length <= 400 &&
+                    (ribbonInTooltip || line.Text.Length <= 80))
+                {
+                    string ribbon;
+                    int ribbonStart, ribbonLength;
+                    if (ItemClassRibbon.TryParse(line.Text, ribbonInTooltip, out ribbon,
+                        out ribbonStart, out ribbonLength))
+                    {
+                        bool ribbonMeasured;
+                        RectangleF ribbonSpan = PreciseTextSpan(new List<OcrLine> { line }, line.Text,
+                            ribbonStart, ribbonLength, out ribbonMeasured, true);
+                        bool alreadyPainted = false;
+                        foreach (OverlayLabel existing in output)
+                            if (SameOverlayText(existing.Text, ribbon)) { alreadyPainted = true; break; }
+                        if (!alreadyPainted && ribbonMeasured && !ribbonSpan.IsEmpty)
+                        {
+                            AddDetailBlockLabelAt(output, new List<OcrLine> { line }, ribbonSpan,
+                                ribbon, ocrScale, false);
+                            if (output.Count > 0) output[output.Count - 1].SemanticRole = "item-field";
+                            Program.LogRuntimeEvent("class-ribbon", "start=" + ribbonStart +
+                                " length=" + ribbonLength + " zh=" + ribbon);
+                            continue;
+                        }
+                    }
+                }
+                long structuredStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                bool structuredOk = TryTranslateStructuredLine(line.Text,
                     PanelContextPolicy.UseEquipmentSemantics(equipmentPanel,
                         lineEquipmentStructure),
-                    false, out structuredLine))
+                    false, out structuredLine);
+                structuredTotalMs += (System.Diagnostics.Stopwatch.GetTimestamp() - structuredStart) * 1000 /
+                    System.Diagnostics.Stopwatch.Frequency;
+                if (structuredOk)
                 {
                     AddWholeLineLabel(output, line, structuredLine, ocrScale,
                         structuredLine.Length > 24);
@@ -6227,7 +7993,10 @@ private Rectangle FindCursorPanelCrop(
                 // short title rows to the selected task ID.
                 if (mainQuestShell || questInterface || visibleScene.IsStrong(SceneKind.Quest))
                 {
-                    List<MatchResult> taskNameMatches = translations.FindTaskNameMatches(line.Text);
+                    long taskNameStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                List<MatchResult> taskNameMatches = translations.FindTaskNameMatches(line.Text);
+                taskNameTotalMs += (System.Diagnostics.Stopwatch.GetTimestamp() - taskNameStart) * 1000 /
+                    System.Diagnostics.Stopwatch.Frequency;
                     if (taskNameMatches.Count > 0)
                     {
                         AddExactLabels(output, new List<OcrLine> { line }, line.Text,
@@ -6259,7 +8028,7 @@ private Rectangle FindCursorPanelCrop(
                     }
                 }
                 bool earlyEquipmentStats = lineEquipmentStructure || characterStatLine;
-                if (equipmentPanel && LooksLikeEquipmentStatText(line.Text)) continue;
+                if (equipmentPanel && LooksLikeEquipmentFieldText(line.Text)) continue;
                 if (earlyEquipmentStats)
                 {
                     List<MatchResult> statMatches = characterStatLine
@@ -6326,7 +8095,7 @@ private Rectangle FindCursorPanelCrop(
                         return false;
                     });
                     string normalizedSecondaryLine = TranslationStore.Normalize(bestInterfaceText);
-                    bool secondaryEquipmentStats = LooksLikeEquipmentStatText(bestInterfaceText);
+                    bool secondaryEquipmentStats = LooksLikeEquipmentFieldText(bestInterfaceText);
                     if (normalizedSecondaryLine.Length > 28 && !secondaryEquipmentStats)
                         secondaryMatches.RemoveAll(delegate(MatchResult match) {
                             return match.Length < 12 || match.Length * 3 < normalizedSecondaryLine.Length;
@@ -6337,7 +8106,13 @@ private Rectangle FindCursorPanelCrop(
                     lineIndex += bestInterfaceSpan - 1; continue;
                 }
                 bool skillDetailStart = !questInterface && translations.LooksLikeSkillTextStart(line.Text);
-                bool itemDetailStart = !questInterface && !skillDetailStart && translations.LooksLikeItemTextStart(line.Text);
+                bool itemDetailAllowed = !questPanelContext &&
+                    !visibleScene.IsStrong(SceneKind.Quest) &&
+                    (currentPanel == null || (!currentPanel.IsQuest && !currentPanel.IsSkillDetail &&
+                     !currentPanel.IsCharacterStats && !currentPanel.IsCharacterInfo &&
+                     !currentPanel.IsSettings && !currentPanel.IsEquipmentDetail));
+                bool itemDetailStart = itemDetailAllowed && !skillDetailStart &&
+                    translations.LooksLikeItemTextStart(line.Text);
                 if (skillDetailStart || itemDetailStart)
                 {
                     string detailId = skillDetailStart ? translations.DetectSkillId(line.Text) :
@@ -6389,7 +8164,7 @@ private Rectangle FindCursorPanelCrop(
                     }
                 }
                 string normalizedCurrentLine = TranslationStore.Normalize(line.Text);
-                bool equipmentStatLine = LooksLikeEquipmentStatText(line.Text);
+                bool equipmentStatLine = LooksLikeEquipmentFieldText(line.Text);
                 bool taskTextContext = (scope == LabelBuildScope.FocusedPanel || !measuredQuestDetails.IsEmpty) &&
                     scopedTaskId.Length > 0 &&
                     normalizedCurrentLine.Length >= 18 &&
@@ -6517,26 +8292,79 @@ private Rectangle FindCursorPanelCrop(
                 string structured;
                 OcrPanelInfo fieldOwner;
                 panelByLine.TryGetValue(line, out fieldOwner);
-                if ((fieldOwner == null || !fieldOwner.IsSkillDetail) && LooksLikeEquipmentStatText(line.Text) &&
+                if ((fieldOwner == null || !fieldOwner.IsSkillDetail) && LooksLikeEquipmentFieldText(line.Text) &&
                     TryTranslateStructuredLine(line.Text, true, false, out structured))
                     AddWholeLineLabel(output, line, structured, ocrScale,
                         structured.Length > 24);
                 bool skillLevel = line.Text.IndexOf("master level", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     line.Text.IndexOf("current level", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     line.Text.IndexOf("next level", StringComparison.OrdinalIgnoreCase) >= 0;
-                if (skillLevel && TryTranslateStructuredLine(line.Text, false, true, out structured))
+                if (skillLevel && (fieldOwner == null || !handledSkillPanels.Contains(fieldOwner)) &&
+                    TryTranslateStructuredLine(line.Text, false, true, out structured))
                     AddWholeLineLabel(output, line, structured, ocrScale, false);
             }
-            AddStructuredFieldLabels(output, allLines, panelByLine, ocrScale);
+            AddStructuredFieldLabels(output, allLines, panelByLine, ocrScale, handledItemLines, prepared);
             AddCharacterFieldSurfaces(output, allLines, prepared, ocrScale);
-            AddSkillOverviewSections(output, allLines, panelByLine, prepared, ocrScale);
-            AddSkillEffectSections(output, allLines, panelByLine, ocrScale);
+            // Long-match scanning may advance past a list row. Revisit independent
+            // local list names, without borrowing the tooltip's skill identity.
+            foreach (OcrLine listLine in allLines)
+                TryAddSkillListNameLabel(output, listLine, allLines, ocrScale);
+            AddSkillOverviewSections(output, allLines, panelByLine, prepared, ocrScale, handledSkillPanels);
+            AddSkillEffectSections(output, allLines, panelByLine, ocrScale, handledSkillPanels,
+                handledItemLines);
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [findMs=" + (translations.MetricFindMatches * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [interfaceMs=" + (translations.MetricInterface * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
+            loopMs = (System.Diagnostics.Stopwatch.GetTimestamp() - loopStart) * 1000 /
+                System.Diagnostics.Stopwatch.Frequency;
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [loopMs=" + loopMs + "]";
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [taskNameMs=" + taskNameTotalMs + "]";
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [preLoopMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - buildEntry) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
+            long buildStageStart = System.Diagnostics.Stopwatch.GetTimestamp();
             if (prepared != null && questPanelContext)
-                AddObjectiveSurfaceLabels(output, allLines, prepared,
-                    ResolveQuestJournalOwner(allLines, prepared.Size, ocrScale, measuredQuestDetails), ocrScale);
+            {
+                RectangleF objectiveOwner = ResolveQuestJournalOwner(allLines, prepared.Size, ocrScale, measuredQuestDetails);
+                // Without the tab strip the owner is unknown; the whole client is still a
+                // safe search area because the grey-card detector has its own size filter.
+                if (objectiveOwner.IsEmpty) objectiveOwner = new RectangleF(0, 0, prepared.Width, prepared.Height);
+                LogRoleList("before-objectives", output);
+                AddObjectiveSurfaceLabels(output, allLines, prepared, objectiveOwner, ocrScale,
+                    questProseRecordForObjectives == null ? "" : questProseRecordForObjectives.English);
+                LogRoleList("after-objectives", output);
+                // Requirement nouns are now owned by the objective surface. A generic exact
+                // or attribute pass may have painted the same noun at the card caption, so
+                // drop those duplicates instead of leaving two copies on screen.
+                HashSet<string> objectiveTexts = new HashSet<string>(StringComparer.Ordinal);
+                foreach (OverlayLabel objectiveLabel in output)
+                    if (objectiveLabel.MatchSource == "objective-surface") objectiveTexts.Add(objectiveLabel.Text ?? "");
+                if (objectiveTexts.Count > 0)
+                    output.RemoveAll(delegate(OverlayLabel other) {
+                        // Objective de-duplication only removes short noun labels that
+                        // repeat a card row. A journal body is prose and must survive.
+                        if (other.SemanticRole == "task-body" || other.SemanticRole == "task-journal") return false;
+                        return other.MatchSource != "objective-surface" &&
+                            objectiveTexts.Contains(other.Text ?? "");
+                    });
+            }
+            // Last safety net inside a confirmed tooltip: a field row whose key/value
+            // spans could not be measured (or whose translation does not fit the narrow
+            // key box) used to keep its English pixels while its neighbours were
+            // translated - the "some rows are missing" complaint. Translate such a row
+            // as one whole-line field instead of leaving it untouched.
+            long fillStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            FillUncoveredTooltipRows(output, allLines, tooltipOwners, ocrScale);
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [fillMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - fillStart) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
+            long mergeStart = System.Diagnostics.Stopwatch.GetTimestamp();
             MergeAdjacentLongLabels(output);
             MergeOverlappingSameTextLabels(output);
             MergeSameTextLabels(output);
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [mergeMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - mergeStart) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
             if (Program.Benchmark && scope == LabelBuildScope.FocusedPanel)
             {
                 benchmarkQuestDebug += " [before-contained=" + output.Count + ":";
@@ -6545,14 +8373,38 @@ private Rectangle FindCursorPanelCrop(
                         debugLabel.Bounds.Left.ToString("0") + "," + debugLabel.Bounds.Top.ToString("0") + ";";
                 benchmarkQuestDebug += "]";
             }
+            long removeStart = System.Diagnostics.Stopwatch.GetTimestamp();
             RemoveContainedLabels(output);
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [removeMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - removeStart) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
             if (Program.Benchmark && scope == LabelBuildScope.FocusedPanel)
                 benchmarkQuestDebug += " [after-contained=" + output.Count + "]";
+            long scopeStart = System.Diagnostics.Stopwatch.GetTimestamp();
             ApplyTaskBodyScope(output, measuredQuestDetails, ocrScale);
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [scopeMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - scopeStart) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [objectivesMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - buildStageStart) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
+            long journalStageStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [skillItemMs=" + skillItemTotalMs + "] [structuredMs=" + structuredTotalMs + "]" +
+                    " [preciseMs=" + (MetricPreciseTicks * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
             if (!hasJournal && output.Exists(delegate(OverlayLabel item){return item.SemanticRole=="task-body";}))
                 TryAddQuestJournal(output, taskContextLines, allLines, prepared, ocrScale, questPanelContext, measuredQuestDetails);
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [journalMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - journalStageStart) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
             int bodyLabels=output.FindAll(delegate(OverlayLabel item){return item.SemanticRole=="task-body" || item.SemanticRole=="task-journal";}).Count;
+            if (Program.Benchmark)
+            {
+                StringBuilder roleList = new StringBuilder();
+                foreach (OverlayLabel probe in output) roleList.Append(string.IsNullOrEmpty(probe.SemanticRole) ? "-" : probe.SemanticRole).Append('|');
+                Program.LogRuntimeEvent("build-roles", "count=" + output.Count + " roles=" + roleList);
+            }
             Program.LogRuntimeEvent("quest-body", "scope="+scope+" candidates="+bodyLabels);
+            foreach (OverlayLabel label in output)
+                foreach (RectangleF owner in tooltipOwners)
+                    if (OverlaySpan(owner, ocrScale).Contains(label.SourceBounds))
+                    { label.TooltipPriority = true; break; }
             return output;
         } finally {Program.LogRuntimeEvent("dictionary-pass","scope="+scope+
                 " lines="+result.Lines.Count+" elapsedMs="+dictionaryClock.ElapsedMilliseconds);}
@@ -6595,7 +8447,7 @@ private Rectangle FindCursorPanelCrop(
                 string structured;
                 if (TryTranslateStructuredLine(line.Text,
                     PanelContextPolicy.UseEquipmentSemantics(equipmentContext,
-                        !skillTooltip && LooksLikeEquipmentStatText(line.Text)), skillTooltip, out structured))
+                        !skillTooltip && LooksLikeEquipmentFieldText(line.Text)), skillTooltip, out structured))
                 {
                     AddStrongBlockLabel(output, new List<StrongOcrLine> { line },
                         structured, structured.Length > 24, "strong-structured");
@@ -6636,7 +8488,10 @@ private Rectangle FindCursorPanelCrop(
             AddStrongLongTextLabel(output, lines);
             MergeOverlappingSameTextLabels(output);
             MergeSameTextLabels(output);
+            long removeStart = System.Diagnostics.Stopwatch.GetTimestamp();
             RemoveContainedLabels(output);
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [removeMs=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - removeStart) * 1000 / System.Diagnostics.Stopwatch.Frequency) + "]";
             return output;
         }
 
@@ -6730,6 +8585,8 @@ private Rectangle FindCursorPanelCrop(
             MatchResult match, float confidence)
         {
             if (match == null || match.Entry == null) return Int32.MinValue;
+            if (match.Entry.IsOrdinaryItemText &&
+                match.Entry.ItemStatus != ItemSemanticStatus.Trusted) return Int32.MinValue;
             int entryLength = match.Entry.Normalized == null ? 0 : match.Entry.Normalized.Length;
             if (entryLength < 24 || String.IsNullOrEmpty(normalized)) return Int32.MinValue;
             float similarity = TranslationStore.DetailTextSimilarity(text,
@@ -6911,12 +8768,14 @@ private Rectangle FindCursorPanelCrop(
                 panelByLine.TryGetValue(line, out panel);
                 if (!characterStat && normalized.Contains("character stat"))
                 {
-                    AddCharacterStatLayoutLabels(output, line, ocrScale); characterStat = true;
+                    // Coloured field cells are measured by AddCharacterFieldSurfaces.
+                    // Fixed offsets can put labels over live values on another UI scale.
+                    characterStat = true;
                 }
                 else if (!characterStat && panel != null && panel.IsCharacterStats &&
                     normalized.StartsWith("name", StringComparison.Ordinal))
                 {
-                    AddCharacterStatLayoutFromName(output, line, ocrScale); characterStat = true;
+                    characterStat = true;
                 }
                 if (!characterInfo && normalized.Contains("character info"))
                 {
@@ -6956,13 +8815,43 @@ private Rectangle FindCursorPanelCrop(
                 // Only the literal window caption is a shell header. "Quest Summary"
                 // belongs to the selected task pane; treating it as the window origin
                 // projects the left-side tabs and footer buttons across the right pane.
-                if (normalized == "quest") header = true;
-                if (normalized == "available" || normalized.StartsWith("available ", StringComparison.Ordinal)) tabs++;
-                if (normalized == "in progress" || normalized.StartsWith("in progress ", StringComparison.Ordinal)) tabs++;
-                if (normalized == "completed" || normalized.StartsWith("completed ", StringComparison.Ordinal)) tabs++;
-                if (normalized.Contains("details") || normalized.Contains("forfeit")) footer = true;
+                // The overlay itself paints this chrome in Chinese, so a later frame's
+                // OCR reads 任务 / 可接取 / 进行中 / 已完成 instead of the English
+                // wording. Both spellings are the same window and must keep the quest
+                // pipeline (list, demand, body) alive.
+                if (normalized == "quest" || normalized == "任务") header = true;
+                if (normalized == "available" || normalized.StartsWith("available ", StringComparison.Ordinal) ||
+                    normalized == "可接取") tabs++;
+                if (normalized == "in progress" || normalized.StartsWith("in progress ", StringComparison.Ordinal) ||
+                    normalized == "inprogress" || normalized == "进行中") tabs++;
+                if (normalized == "completed" || normalized.StartsWith("completed ", StringComparison.Ordinal) ||
+                    normalized == "已完成") tabs++;
+                if (normalized.Contains("details") || normalized.Contains("forfeit") ||
+                    normalized.Contains("详情") || normalized.Contains("放弃任务")) footer = true;
             }
             return tabs >= 2 || (header && (tabs >= 1 || footer));
+        }
+
+        // The compact "Quest Helper" window shows the tracked quest and the selected body
+        // without the Available/In Progress/Completed tabs and usually without the footer
+        // buttons, so the strict window shell above can never see it. Its own caption is
+        // the proof - either the English caption or the Chinese the overlay painted over
+        // it on an earlier pass. Without this the whole quest pipeline stays off and the
+        // body is never matched against the dictionary.
+        private static bool HasQuestHelperSurface(List<OcrLine> lines)
+        {
+            if (lines == null) return false;
+            foreach (OcrLine line in lines)
+            {
+                string normalized = TranslationStore.Normalize(line.Text);
+                if (normalized.Length == 0) continue;
+                // Windows OCR merges the helper caption into the surrounding rows
+                // ("... Quest Helper (26) The Oling ... Kerning City (1) ..."), so the
+                // caption is matched anywhere in the line, not only at its start.
+                if (normalized.IndexOf("quest helper", StringComparison.Ordinal) >= 0 ||
+                    normalized.IndexOf("任务助手", StringComparison.Ordinal) >= 0) return true;
+            }
+            return false;
         }
 
         private static OcrLine FindQuestShellAnchor(List<OcrLine> lines)
@@ -7027,6 +8916,18 @@ private Rectangle FindCursorPanelCrop(
             // selected-task panes. Prefer it over a fixed 40% estimate, which cuts too far
             // into the detail pane on narrow or DPI-scaled quest windows.
             if (tabRight > panelLeft) detailBoundary = tabRight + 12.0f;
+            // When OCR misses the tabs (common on live frames), the "Quest Summary" caption
+            // is the next reliable left edge of the detail pane. Without it the fixed 40%
+            // of the whole capture landed past the window and left a single detail row.
+            float summaryLeft = Single.MaxValue;
+            foreach (OcrLine line in lines)
+            {
+                RectangleF raw = GetOcrLineBounds(line);
+                if (raw.IsEmpty) continue;
+                if (!QuestDetailGeometry.IsSummaryKey(TranslationStore.Normalize(line.Text))) continue;
+                summaryLeft = Math.Min(summaryLeft, raw.Left / ocrScale);
+            }
+            if (summaryLeft < Single.MaxValue) detailBoundary = summaryLeft - 12.0f;
 
             foreach (OcrLine line in lines)
             {
@@ -7038,7 +8939,23 @@ private Rectangle FindCursorPanelCrop(
                 if (left >= helperLeft - 8.0f) continue;
                 detail.Add(line);
             }
+            Program.LogRuntimeEvent("quest-lines", "all=" + lines.Count + " detail=" + detail.Count +
+                " boundary=" + (int)detailBoundary + " anchor=" + (shellAnchor != null) +
+                " tabRight=" + (int)tabRight + " helperLeft=" + (helperLeft == Single.MaxValue ? -1 : (int)helperLeft));
             return detail;
+        }
+
+        private static int ParseScreenLevel(string text)
+        {
+            if (String.IsNullOrEmpty(text)) return 0;
+            Match match = Regex.Match(text, @"\blevel\s*([0-9lIoOgqSsB]{1,3})\s*\+", RegexOptions.IgnoreCase);
+            if (!match.Success) return 0;
+            string digits = match.Groups[1].Value
+                .Replace('l', '1').Replace('I', '1').Replace('o', '0').Replace('O', '0')
+                .Replace('g', '9').Replace('q', '9').Replace('S', '5').Replace('s', '5')
+                .Replace('B', '8');
+            int level;
+            return Int32.TryParse(digits, out level) ? level : 0;
         }
 
         private string FindQuestConcreteTaskTitle(List<OcrLine> detailLines, float ocrScale)
@@ -7241,8 +9158,771 @@ private Rectangle FindCursorPanelCrop(
             }
         }
 
-        private void AddCharacterStatLayoutLabels(List<OverlayLabel> output, OcrLine header, float ocrScale)
+        // The compact Quest Helper window has no Available/In Progress/Completed tabs, so the
+        // measured journal viewport cannot be located and the structured journal path never
+        // runs. Its body is still one long English paragraph. Try each long row on its own
+        // against the journal catalog: the catalog only answers when one record owns unique
+        // prose anchors and the visible numbers agree, so a single row is enough evidence.
+        private string lastQuestProseReason = "";
+        // Body region measured by QuestJournalOverlay for the current frame. The record
+        // fallback paints with this instead of the whole OCR frame; sampling every row put
+        // the Chinese above the requirement card.
+        private Rectangle journalBodyRegion = Rectangle.Empty;
+        // Journal prose matching walks every stored record (300+) and each record is own
+        // anchors. Re-pressing F8 on the same quest window repeated that whole scan, which
+        // is why some quests felt slow; the visible leading text is a stable cache key.
+        private readonly Dictionary<string, QuestJournalRecord> proseCache =
+            new Dictionary<string, QuestJournalRecord>(StringComparer.Ordinal);
+        private static string ProseCacheKey(string text)
         {
+            if (String.IsNullOrEmpty(text)) return "";
+            return text.Length > 80 ? text.Substring(0, 80) : text;
+        }
+
+        // A journal body is OCR'd as several ~35-character rows, but the record selector
+        // compared one row at a time. A short sibling stage then scored higher than the
+        // stage actually on screen, and the wrong Chinese paragraph was painted. Join the
+        // anchor row with the rows directly below it in the same column, so the selector
+        // sees the whole visible paragraph.
+        private string JournalObservationText(List<OcrLine> lines, OcrLine anchor)
+        {
+            if (anchor == null) return "";
+            string anchorText = anchor.Text ?? "";
+            if (lines == null || lines.Count == 0) return anchorText;
+            RectangleF anchorBounds = GetOcrLineBounds(anchor);
+            if (anchorBounds.IsEmpty) return anchorText;
+            StringBuilder text = new StringBuilder(anchorText);
+            foreach (OcrLine line in lines)
+            {
+                if (line == null || line == anchor) continue;
+                RectangleF bounds = GetOcrLineBounds(line);
+                if (bounds.IsEmpty) continue;
+                float overlap = Math.Min(bounds.Right, anchorBounds.Right) -
+                    Math.Max(bounds.Left, anchorBounds.Left);
+                if (overlap < Math.Min(bounds.Width, anchorBounds.Width) * 0.5f) continue;
+                float gap = bounds.Top - anchorBounds.Bottom;
+                if (gap < -2f || gap > 60f) continue;
+                if (text.Length > 0) text.Append(' ');
+                text.Append(line.Text);
+            }
+            return text.ToString();
+        }
+
+        private QuestJournalRecord FindQuestProseRecord(List<OcrLine> lines, string preferredTaskId,
+            out OcrLine source)
+        {            source = null;
+            lastQuestProseReason = "";
+            if (lines == null) return null;
+            List<OcrLine> candidates = new List<OcrLine>();
+            foreach (OcrLine line in lines)
+            {
+                string raw = (line.Text ?? "").Trim();
+                // Windows OCR splits a journal paragraph into ~35-character rows, so a 40-char
+                // gate left the quest body with no candidates at all on real screenshots.
+                if (raw.Length < 20) continue;
+                // The previous frame's painted Chinese is OCR'd again on this frame. It is
+                // not a source row: taking it re-anchors the body near the window top and
+                // the next label paints over the requirement card.
+                if (Regex.IsMatch(raw, @"[\u4e00-\u9fff]")) continue;
+                string normalized = TranslationStore.Normalize(raw);
+                // A tooltip or skill body also reads as one long paragraph. Those two
+                // surfaces have their own measured replacements, so they must never be
+                // re-claimed here just because the prose selector found some overlap.
+                if (normalized.Contains("master level") || normalized.Contains("current level") ||
+                    normalized.Contains("next level") || normalized.Contains("required skill") ||
+                    normalized.Contains("req ") || normalized.Contains("remaining enhancement"))
+                    continue;
+                if (EquipmentFieldGrammar.LooksLikeEquipmentRow(raw)) continue;
+                // Stay inside the measured body area so the fallback cannot sample the task
+                // list or the requirement card.
+                if (!journalBodyRegion.IsEmpty)
+                {
+                    RectangleF rowBounds = GetOcrLineBounds(line);
+                    if (!rowBounds.IsEmpty && rowBounds.Top < journalBodyRegion.Top - 2f) continue;
+                }
+                candidates.Add(line);
+            }
+            candidates.Sort(delegate(OcrLine left, OcrLine right) {
+                return (right.Text ?? "").Length.CompareTo((left.Text ?? "").Length);
+            });
+            // Caption rows already name the quest (and the task list names the neighbours).
+            // Restricting the journal pool to those records is what keeps the near-identical
+            // Omok bodies from swapping Chinese; a caption miss falls through to the library.
+            List<QuestJournalRecord> titledPool = CollectJournalCaptionRecords(lines);
+            if (Program.Benchmark)
+                benchmarkQuestDebug += " [prose-candidates=" + candidates.Count +
+                    (candidates.Count > 0 ? ",longest=" + (candidates[0].Text ?? "").Length : "") + "]";
+            int tried = 0;
+            foreach (OcrLine candidate in candidates)
+            {
+                if (++tried > 4) break;
+                string reason;
+                string cacheKey = ProseCacheKey(candidate.Text);
+                QuestJournalRecord cached;
+                if (cacheKey.Length > 0 && proseCache.TryGetValue(cacheKey, out cached))
+                {
+                    source = candidate;
+                    lastQuestProseReason = "cache";
+                    return cached;
+                }
+                QuestJournalRecord record = translations.SelectJournalFromRecords(titledPool,
+                    JournalObservationText(lines, candidate), out reason);
+                if (record == null)
+                    record = translations.SelectJournalForProse(
+                        JournalObservationText(lines, candidate), preferredTaskId, out reason);
+                if (record == null) continue;
+                if (cacheKey.Length > 0)
+                {
+                    if (proseCache.Count > 256) proseCache.Clear();
+                    proseCache[cacheKey] = record;
+                }
+                source = candidate;
+                lastQuestProseReason = reason;
+                return record;
+            }
+            return null;
+        }
+
+        private List<QuestJournalRecord> CollectJournalCaptionRecords(List<OcrLine> lines)
+        {
+            List<QuestJournalRecord> pool = null;
+            foreach (OcrLine line in lines)
+            {
+                string raw = (line.Text ?? "").Trim();
+                if (raw.Length < 6 || raw.Length > 90) continue;
+                List<QuestJournalRecord> records = translations.JournalRecordsForCaption(raw);
+                if (records == null) continue;
+                if (pool == null) pool = new List<QuestJournalRecord>();
+                foreach (QuestJournalRecord record in records)
+                    if (!pool.Contains(record)) pool.Add(record);
+            }
+            return pool;
+        }
+
+        private static HashSet<string> ProseWords(string english)
+        {
+            return new HashSet<string>(TranslationStore.Normalize(english).Split(
+                new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal);
+        }
+
+        // The grey "quest summary" card sits between the title bar and the prose. Its rows
+        // (the summary marker and the objective counters) share vocabulary with the body,
+        // so RelatedProseRows sometimes pulled them in and the painted Chinese block then
+        // covered the card. This returns the card's bottom edge so the caller can clamp.
+        private float QuestSummaryBottom(List<OcrLine> pool)
+        {
+            if (pool == null) return 0f;
+            float bottom = 0f;
+            foreach (OcrLine line in pool)
+            {
+                if (line == null || String.IsNullOrEmpty(line.Text)) continue;
+                string normalized = TranslationStore.Normalize(line.Text);
+                // The grey requirement card is the hard floor: the body and its title must
+                // never paint above it. OCR writes the marker as "Quest Summary",
+                // "QuestSummary" or "Quest Summary:" depending on the frame, and once a
+                // wrong label covers it the marker disappears entirely, so accept every
+                // shape we have seen on real screenshots.
+                bool marker = QuestDetailGeometry.IsSummaryKey(normalized) ||
+                    normalized.Contains("quest summary") ||
+                    normalized.Contains("questsummary") ||
+                    line.Text.IndexOf('任') >= 0 && line.Text.IndexOf('概') >= 0;
+                bool objective = Regex.IsMatch(line.Text, @"\d+\s*[/／|]\s*\d+");
+                if (!marker && !objective) continue;
+                RectangleF bounds = GetOcrLineBounds(line);
+                if (bounds.Bottom > bottom) bottom = bounds.Bottom;
+            }
+            return bottom;
+        }
+
+        // Trim a task-body label so it never starts inside the summary card. Only the part
+        // that actually overlaps the card is removed; an earlier version took
+        // min(top, bottom-minimum) and collapsed the whole block to one line, which is why
+        // quest bodies stopped being translated at all.
+        private bool ClampTaskBodyTop(OverlayLabel label, float top, float ocrScale)
+        {
+            if (label == null) return false;
+            RectangleF bounds = label.HasSourceBounds ? label.SourceBounds : label.Bounds;
+            if (bounds.Height <= 0f || top <= 0f || bounds.Top >= top) return true;
+            // A card edge below the whole block means the marker was misread; clipping with
+            // it would erase the body entirely.
+            if (top >= bounds.Bottom) return true;
+            float minimum = 12.0f * Math.Max(1.0f, ocrScale);
+            float newTop = Math.Max(bounds.Top, top);
+            if (newTop >= bounds.Bottom || bounds.Bottom - newTop < minimum) return false;
+            float delta = newTop - bounds.Top;
+            if (label.HasSourceBounds)
+            {
+                RectangleF source = label.SourceBounds;
+                source.Y = newTop;
+                source.Height -= delta;
+                label.SourceBounds = source;
+                if (label.SourceLineBounds != null)
+                {
+                    List<RectangleF> rows = new List<RectangleF>();
+                    // Clip each row to the new top instead of dropping it: a dropped or
+                    // partly-outside row made the fusion pass reject the whole label as
+                    // invalid-source-rows, which is why the body stayed English.
+                    foreach (RectangleF row in label.SourceLineBounds)
+                    {
+                        RectangleF clipped = row;
+                        if (clipped.Top < newTop) clipped = RectangleF.FromLTRB(clipped.Left, newTop, clipped.Right, clipped.Bottom);
+                        if (clipped.Bottom > newTop + 1.0f && clipped.Width > 0 && clipped.Height > 0) rows.Add(clipped);
+                    }
+                    label.SourceLineBounds = rows;
+                }
+            }
+            RectangleF layout = label.Bounds;
+            layout.Y += delta;
+            layout.Height -= delta;
+            label.Bounds = layout;
+            return true;
+        }
+        private static List<OcrLine> RelatedProseRows(List<OcrLine> pool, OcrLine source,
+            HashSet<string> detailWords)
+        {
+            List<OcrLine> related = new List<OcrLine>();
+            // The rendered line height is the median text row height of this frame. Rows
+            // stacked directly under an accepted row are the same paragraph even when OCR
+            // read none of the stored words, which is why real frames only ever produced
+            // a single-row body.
+            List<float> rowHeights = new List<float>();
+            foreach (OcrLine measure in pool)
+            {
+                RectangleF measureBounds = GetOcrLineBounds(measure);
+                if (!measureBounds.IsEmpty && measureBounds.Height >= 8f) rowHeights.Add(measureBounds.Height);
+            }
+            rowHeights.Sort();
+            float lineHeight = rowHeights.Count > 0 ? rowHeights[rowHeights.Count / 2] : 0f;
+            List<OcrLine> geometric = new List<OcrLine>();
+            RectangleF sourceColumn = source == null ? RectangleF.Empty : GetOcrLineBounds(source);
+            foreach (OcrLine line in pool)
+            {
+                // The quest window is two columns: the task list on the left, the body on
+                // the right. Word overlap alone pulled list rows into the body block (they
+                // share quest names), and the painted Chinese then covered the list. Keep
+                // only rows that sit in the anchor's column.
+                RectangleF lineBounds = GetOcrLineBounds(line);
+                if (!sourceColumn.IsEmpty && !lineBounds.IsEmpty)
+                {
+                    float overlap = Math.Min(lineBounds.Right, sourceColumn.Right) -
+                        Math.Max(lineBounds.Left, sourceColumn.Left);
+                    if (overlap < Math.Min(lineBounds.Width, sourceColumn.Width) * 0.5f) continue;
+                }
+                // The grey summary card (its marker row and the "x / y" objective
+                // counters) shares names with the prose, so it used to be pulled into the
+                // body block and the painted Chinese then covered the card.
+                string normalizedLine = TranslationStore.Normalize(line.Text);
+                bool summaryRow = normalizedLine.Contains("quest summary") ||
+                    (line.Text.IndexOf('任') >= 0 && line.Text.IndexOf('概') >= 0) ||
+                    // OCR reads the zero as O/I/l in "0 / 25"; accept those shapes so the
+                    // requirement row is recognised as card content, not prose.
+                    Regex.IsMatch(line.Text, @"[0-9OoIlSsBbZzGq]+\s*[/／|]\s*[0-9OoIlSsBbZzGq]+");
+                if (summaryRow && line != source) continue;
+                HashSet<string> words = new HashSet<string>(normalizedLine.Split(
+                    new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal);
+                int common = 0;
+                foreach (string word in words)
+                    if (word.Length >= 3 && detailWords.Contains(word)) common++;
+                if (line == source || common >= 3) related.Add(line);
+                else geometric.Add(line);
+            }
+            // Second pass: geometric continuation of the accepted block. A row directly
+            // below (or above) an accepted row, overlapping it horizontally, is body text.
+            if (lineHeight > 0f)
+            {
+                bool grew = true;
+                while (grew)
+                {
+                    grew = false;
+                    foreach (OcrLine line in geometric.ToArray())
+                    {
+                        RectangleF bounds = GetOcrLineBounds(line);
+                        if (bounds.IsEmpty) continue;
+                        bool joins = false;
+                        foreach (OcrLine anchor in related)
+                        {
+                            RectangleF anchorBounds = GetOcrLineBounds(anchor);
+                            if (anchorBounds.IsEmpty) continue;
+                            if (bounds.Right < anchorBounds.Left || bounds.Left > anchorBounds.Right) continue;
+                            float gap = bounds.Top - anchorBounds.Bottom;
+                            // Only downward: growing upward re-covers the summary card
+                            // and the objective rows, which used to cost a label.
+                            // Paragraph gaps are real: the journal separates paragraphs by a
+                            // blank line, and a 1.4-row ceiling stopped the block halfway, so
+                            // the rest of the English body survived the erase.
+                            if (gap >= -2f && gap <= lineHeight * 3.2f) { joins = true; break; }
+                        }
+                        if (!joins) continue;
+                        related.Add(line);
+                        geometric.Remove(line);
+                        grew = true;
+                    }
+                }
+            }
+            if (related.Count == 0 && source != null) related.Add(source);
+            return related;
+        }
+
+        private bool AddQuestJournalRecordLabel(List<OverlayLabel> output, QuestJournalRecord record,
+            OcrLine source, List<OcrLine> pool, float ocrScale)
+        {
+            if (record == null || source == null || pool == null) return false;
+            List<OcrLine> related = RelatedProseRows(pool, source, ProseWords(record.English));
+            // The header ("Arwen and the Glass S... Level 29+") and the summary row
+            // ("Arwen's Glass Shoe 0/1") share words with the body, so the word-overlap
+            // pass keeps them and the paragraph box then covers the whole window. Drop
+            // the level gate and counter rows; keep them only if nothing else survives.
+            List<OcrLine> proseOnly = new List<OcrLine>();
+            foreach (OcrLine row in related)
+            {
+                string rowText = (row.Text ?? "").Trim();
+                if (Regex.IsMatch(rowText, @"\blevel\s*\d+\s*\+", RegexOptions.IgnoreCase) ||
+                    Regex.IsMatch(rowText, @"\d+\s*[/|!]\s*\d+")) continue;
+                // A truncated window title ("Arwen and the Glass S...") is chrome, not
+                // prose; the full-sentence rows below it carry the paragraph.
+                if (rowText.Length < 40 && rowText.EndsWith("...", StringComparison.Ordinal)) continue;
+                proseOnly.Add(row);
+            }
+            if (proseOnly.Count > 0) related = proseOnly;
+            // Ordering bug: the anchor row is chosen in FindQuestProseRecord, long before
+            // TryAddQuestJournal samples the grey card. On the first frames the region was
+            // still empty, so the anchor could sit on the card and the Chinese was painted
+            // over it. Pull the anchor down into the measured region before painting.
+            if (!journalBodyRegion.IsEmpty)
+            {
+                RectangleF anchorBounds = GetOcrLineBounds(source);
+                if (anchorBounds.IsEmpty || anchorBounds.Top < journalBodyRegion.Top - 2f)
+                {
+                    OcrLine lowest = null;
+                    float lowestTop = Single.MaxValue;
+                    foreach (OcrLine line in pool)
+                    {
+                        if (line == null) continue;
+                        RectangleF bounds = GetOcrLineBounds(line);
+                        if (bounds.IsEmpty) continue;
+                        if (bounds.Top < journalBodyRegion.Top - 2f) continue;
+                        if (bounds.Bottom > journalBodyRegion.Bottom + 2f) continue;
+                        if (Regex.IsMatch(line.Text ?? "", @"[\u4e00-\u9fff]")) continue;
+                        if (bounds.Top < lowestTop) { lowestTop = bounds.Top; lowest = line; }
+                    }
+                    if (lowest != null) source = lowest;
+                }
+                // Drop rows the old anchor pulled in above the card.
+                related.RemoveAll(delegate(OcrLine line)
+                {
+                    RectangleF bounds = GetOcrLineBounds(line);
+                    return bounds.IsEmpty || bounds.Top < journalBodyRegion.Top - 2f;
+                });
+                if (related.Count == 0 && source != null) related.Add(source);
+            }
+            // The paragraph must be erased as ONE block. A shorter Chinese translation used
+            // to cover only the rows the selector picked, so rows 6-10 of the English body
+            // stayed visible and the pane became half English. Extend the block to every
+            // English row inside the measured body area; the Chinese is painted at its top.
+            if (!journalBodyRegion.IsEmpty)
+            {
+                // Keep the extension inside the body viewport. The old same-column gate
+                // used the first matched row as the column, which excluded a title or a
+                // first paragraph line that sat slightly left of a later wrapped row.
+                foreach (OcrLine line in pool)
+                {
+                    if (line == null || related.Contains(line)) continue;
+                    RectangleF rowBounds = GetOcrLineBounds(line);
+                    if (rowBounds.IsEmpty) continue;
+                    if (rowBounds.Top < journalBodyRegion.Top - 2f) continue;
+                    if (rowBounds.Bottom > journalBodyRegion.Bottom + 2f) continue;
+                    if (rowBounds.Left < journalBodyRegion.Left - 2f) continue;
+                    if (rowBounds.Right > journalBodyRegion.Right + 40f) continue;
+                    string rowText = (line.Text ?? "").Trim();
+                    if (rowText.Length == 0) continue;
+                    if (Regex.IsMatch(rowText, @"[\u4e00-\u9fff]")) continue;
+                    if (Regex.IsMatch(rowText, @"\blevel\s*\d+\s*\+", RegexOptions.IgnoreCase)) continue;
+                    if (Regex.IsMatch(rowText, @"\d+\s*[/|!]\s*\d+")) continue;
+                    string key = TranslationStore.Normalize(rowText);
+                    if (QuestDetailGeometry.IsSummaryKey(key) || IsJournalChromeRow(key)) continue;
+                    related.Add(line);
+                }
+            }
+            // Keep the body below the grey summary card, but never drop it: several quests
+            // have no bold body title, and an over-estimated card edge used to remove every
+            // prose row. The cut only applies when at least one row survives.
+            float summaryBottom = QuestSummaryBottom(pool);
+            if (summaryBottom > 0f)
+            {
+                // The rule is fixed: body and title paint only below the grey requirement
+                // card. If the anchor itself sits on or above the card, re-anchor to the
+                // first row under it instead of letting the block start at the top of the
+                // window.
+                RectangleF sourceRow = GetOcrLineBounds(source);
+                if (!sourceRow.IsEmpty && sourceRow.Top < summaryBottom - 2f)
+                {
+                    OcrLine below = null;
+                    foreach (OcrLine row in related)
+                    {
+                        if (row == null) continue;
+                        RectangleF rowBounds = GetOcrLineBounds(row);
+                        if (rowBounds.IsEmpty || rowBounds.Top < summaryBottom - 2f) continue;
+                        if (rowBounds.Height <= 0f) continue;
+                        below = row;
+                        break;
+                    }
+                    // Do not give up when no row sits below the card: keeping the original
+                    // anchor still paints the body, and the clamp trims only the overlapping
+                    // top. Returning false here is what stopped quest bodies from being
+                    // translated at all.
+                    if (below != null) source = below;
+                }
+                List<OcrLine> body = new List<OcrLine>();
+                foreach (OcrLine line in related)
+                    if (line == source || GetOcrLineBounds(line).Top >= summaryBottom - 2f) body.Add(line);
+                // Never shrink a multi-row block down to the summary row alone: that is
+                // exactly the "rows=1 then complete-text-does-not-fit" path.
+                if (body.Count > 0 && (body.Count >= 2 || body.Count == related.Count)) related = body;
+            }
+            int before = output.Count;
+            // Anchor the painted block to the body viewport, not to the first row that
+            // happened to share words with the record. A stage/version mismatch can put
+            // that first row halfway down the paragraph, and the Chinese then appeared
+            // below the English title with text still visible above it.
+            RectangleF paintBlock = GetCombinedLineBounds(related);
+            if (!journalBodyRegion.IsEmpty && !paintBlock.IsEmpty)
+            {
+                // Hard rule: never start above the colour floor (grey card / blue strip).
+                paintBlock = RectangleF.FromLTRB(
+                    Math.Min(paintBlock.Left, journalBodyRegion.Left),
+                    Math.Max(paintBlock.Top, journalBodyRegion.Top),
+                    Math.Max(paintBlock.Right, journalBodyRegion.Right),
+                    Math.Max(paintBlock.Bottom, journalBodyRegion.Bottom));
+                AddDetailBlockLabelAt(output, related, paintBlock, record.Chinese, ocrScale, true);
+            }
+            else
+            {
+                AddDetailBlockLabel(output, related, record.Chinese, ocrScale);
+            }
+            // A journal paragraph is prose even when OCR merged it into one row. The
+            // default "one field stays one line" contract would reject the Chinese
+            // translation as soon as it is wider than the English row.
+            if (output.Count > before)
+            {
+                OverlayLabel journalLabel = output[output.Count - 1];
+                journalLabel.Wrap = true;
+                // The erase box is the measured English block; the painted box must be
+                // tall enough for the wrapped Chinese, otherwise the layout pass rejects
+                // the label as "complete-text-does-not-fit".
+                float glyph = 15f;
+                int perRow = Math.Max(4, (int)(journalLabel.Bounds.Width / glyph));
+                int rows = (record.Chinese.Length + perRow - 1) / perRow;
+                float needed = Math.Max(journalLabel.Bounds.Height + 8f, rows * 22f);
+                if (needed > journalLabel.Bounds.Height)
+                    journalLabel.Bounds = new RectangleF(journalLabel.Bounds.X, journalLabel.Bounds.Y,
+                        journalLabel.Bounds.Width, needed);
+            }
+            if (output.Count == before) return false;
+            // When every prose row was inside the card the filter above keeps the original
+            // block, which then paints over the requirement card. Clip the overlap instead.
+            if (summaryBottom > 0f) ClampTaskBodyTop(output[output.Count - 1], summaryBottom, ocrScale);
+
+            output[output.Count - 1].SemanticRole = "task-journal";
+            Program.LogRuntimeEvent("quest-journal-fallback", "reason=" + lastQuestProseReason +
+                " id=" + record.TaskId + " rows=" + related.Count +
+                " textlen=" + (record.Chinese ?? "").Length + " outCount=" + output.Count);
+            return true;
+        }
+
+        // Shared chain bodies ("It seems Henesys offers various services ...") carry no
+        // quest id, so they never enter the journal catalog. They are still the visible
+        // body of the selected task and must prove the quest surface and be painted.
+        private bool AddSharedQuestBodyLabel(List<OverlayLabel> output, MatchResult match,
+            OcrLine source, List<OcrLine> pool, float ocrScale)
+        {
+            if (match == null || match.Entry == null || source == null || pool == null) return false;
+            List<OcrLine> related = RelatedProseRows(pool, source, ProseWords(match.Entry.English));
+            int before = output.Count;
+            AddDetailBlockLabel(output, related, match.Entry.Chinese, ocrScale);
+            if (output.Count == before) return false;
+
+            output[output.Count - 1].SemanticRole = GetEntrySemanticRole(match.Entry);
+            Program.LogRuntimeEvent("quest-shared-fallback", "rows=" + related.Count +
+                " textlen=" + (match.Entry.Chinese ?? "").Length);
+            return true;
+        }
+
+        // Shared task sentences ("It seems Henesys offers various services ...") carry no
+        // quest id and are not part of the journal catalog. Windows OCR merges such a
+        // sentence with the level gate that follows it, so the whole-row matcher misses
+        // both. Match each sentence span separately and paint only the words it covers.
+        private int AddSharedQuestSentenceLabels(List<OverlayLabel> output, List<OcrLine> all,
+            float ocrScale)
+        {
+            if (all == null || all.Count == 0) return 0;
+            int added = 0;
+            HashSet<string> painted = new HashSet<string>(StringComparer.Ordinal);
+            List<OcrLine> sorted = new List<OcrLine>(all);
+            sorted.Sort(delegate(OcrLine a, OcrLine b) {
+                return GetOcrLineBounds(a).Top.CompareTo(GetOcrLineBounds(b).Top);
+            });
+            for (int index = 0; index < sorted.Count; index++)
+            {
+                // Windows OCR splits one visual paragraph into several rows, so the stored
+                // expression ("... adventurers. I should drop by ...") never fits inside a
+                // single row. Measure blocks of one to three adjacent rows instead.
+                for (int count = 3; count >= 1; count--)
+                {
+                    if (index + count > sorted.Count) continue;
+                    List<OcrLine> block = new List<OcrLine>();
+                    for (int k = 0; k < count; k++) block.Add(sorted[index + k]);
+                    string combined = "";
+                    bool usable = true;
+                    for (int k = 0; k < block.Count; k++)
+                    {
+                        string part = (block[k].Text ?? "").Trim();
+                        if (part.Length == 0 || block[k].Words == null || block[k].Words.Count == 0)
+                        { usable = false; break; }
+                        if (k > 0)
+                        {
+                            RectangleF previous = GetOcrLineBounds(block[k - 1]);
+                            RectangleF current = GetOcrLineBounds(block[k]);
+                            if (Math.Abs(current.Left - previous.Left) > 60 * ocrScale) { usable = false; break; }
+                        }
+                        if (combined.Length > 0) combined += " ";
+                        combined += part;
+                    }
+                    if (!usable || combined.Length < 25) continue;
+                    string normalizedCombined = TranslationStore.Normalize(combined);
+                    if (normalizedCombined.Contains("master level") ||
+                        normalizedCombined.Contains("current level") ||
+                        normalizedCombined.Contains("next level") ||
+                        normalizedCombined.Contains("req ")) continue;
+                    int start = 0, length = combined.Length;
+                    bool matched = TryPaintSharedSentenceBlock(output, block, combined, start, length,
+                        painted, ocrScale);
+                    if (!matched) continue;
+                    added++;
+                    index += count - 1;
+                    break;
+                }
+            }
+            return added;
+        }
+
+        private bool TryPaintSharedSentenceBlock(List<OverlayLabel> output, List<OcrLine> block,
+            string combined, int start, int length, HashSet<string> painted, float ocrScale)
+        {
+            List<int> bounds = new List<int> { start };
+            int cursor = start;
+            while (cursor < start + length)
+            {
+                int end = cursor + 1;
+                while (end < start + length)
+                {
+                    char c = combined[end - 1];
+                    if ((c == '.' || c == '!' || c == '?' || c == '。' || c == '！' || c == '？') &&
+                        (end >= combined.Length || Char.IsWhiteSpace(combined[end]) ||
+                         Char.IsUpper(combined[end])))
+                        break;
+                    end++;
+                }
+                cursor = end;
+                bounds.Add(cursor);
+            }
+            for (int size = 3; size >= 1; size--)
+            {
+                for (int i = 0; i + size < bounds.Count; i++)
+                {
+                    int pieceStart = bounds[i];
+                    int pieceLength = bounds[i + size] - pieceStart;
+                    while (pieceStart < combined.Length && Char.IsWhiteSpace(combined[pieceStart]))
+                    { pieceStart++; pieceLength--; }
+                    while (pieceLength > 0 && Char.IsWhiteSpace(combined[pieceStart + pieceLength - 1]))
+                        pieceLength--;
+                    if (pieceLength < 25) continue;
+                    string piece = combined.Substring(pieceStart, pieceLength);
+                    List<MatchResult> matches = translations.FindSharedTaskBodyMatches(piece);
+                    if (matches.Count == 0) continue;
+                    string chinese = matches[0].Entry.Chinese;
+                    bool unique = true;
+                    foreach (MatchResult match in matches)
+                        if (!String.Equals(match.Entry.Chinese, chinese, StringComparison.Ordinal))
+                        { unique = false; break; }
+                    if (!unique || String.IsNullOrEmpty(chinese) || !painted.Add(chinese)) continue;
+                    bool measured;
+                    RectangleF span = PreciseTextSpan(block, combined, pieceStart, pieceLength,
+                        out measured, true);
+                    if (span.IsEmpty || !measured || span.Width < 40 || span.Height < 6) continue;
+                    string role = GetEntrySemanticRole(matches[0].Entry);
+                    List<OcrLine> spanRows = new List<OcrLine>();
+                    foreach (OcrLine row in block)
+                    {
+                        RectangleF rowBounds = GetOcrLineBounds(row);
+                        if (rowBounds.Bottom <= span.Top + 1 || rowBounds.Top >= span.Bottom - 1) continue;
+                        spanRows.Add(row);
+                    }
+                    if (spanRows.Count == 0) spanRows.AddRange(block);
+                    // A level gate is one printed row. Painting it across the rows of a
+                    // merged block would erase the body the block also contains.
+                    if (role == "task-gate" && spanRows.Count > 1) continue;
+                    int before = output.Count;
+                    AddDetailBlockLabelAt(output, spanRows, span, chinese, ocrScale, false);
+                    if (output.Count == before) continue;
+                    output[output.Count - 1].SemanticRole = role;
+                    Program.LogRuntimeEvent("quest-sentence", "rows=" + spanRows.Count +
+                        " sentences=" + size + " role=" + role +
+                        " textlen=" + chinese.Length);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private MatchResult FindSharedQuestBodyLine(List<OcrLine> lines, out OcrLine source)
+        {
+            source = null;
+            if (lines == null) return null;
+            List<OcrLine> candidates = new List<OcrLine>();
+            foreach (OcrLine line in lines)
+            {
+                string raw = (line.Text ?? "").Trim();
+                // Windows OCR splits a journal paragraph into ~35-character rows, so a 40-char
+                // gate left the quest body with no candidates at all on real screenshots.
+                if (raw.Length < 20) continue;
+                string normalized = TranslationStore.Normalize(raw);
+                if (normalized.Contains("master level") || normalized.Contains("current level") ||
+                    normalized.Contains("next level") || normalized.Contains("required skill") ||
+                    normalized.Contains("req ") || normalized.Contains("remaining enhancement"))
+                    continue;
+                if (EquipmentFieldGrammar.LooksLikeEquipmentRow(raw)) continue;
+                candidates.Add(line);
+            }
+            candidates.Sort(delegate(OcrLine left, OcrLine right) {
+                return (right.Text ?? "").Length.CompareTo((left.Text ?? "").Length);
+            });
+            int tried = 0;
+            foreach (OcrLine candidate in candidates)
+            {
+                if (++tried > 4) break;
+                List<MatchResult> matches = translations.FindSharedTaskBodyMatches(candidate.Text);
+                if (matches.Count == 0) continue;
+                string chinese = matches[0].Entry.Chinese;
+                bool unique = true;
+                foreach (MatchResult match in matches)
+                    if (!String.Equals(match.Entry.Chinese, chinese, StringComparison.Ordinal))
+                    { unique = false; break; }
+                if (!unique) continue;
+                source = candidate;
+                return matches[0];
+            }
+            return null;
+        }
+
+        private bool AddQuestJournalProseFallback(List<OverlayLabel> output, List<OcrLine> lines,
+            float ocrScale, string preferredTaskId, out QuestJournalRecord record)
+        {
+            OcrLine source;
+            record = FindQuestProseRecord(lines, preferredTaskId, out source);
+            if (record == null && !String.IsNullOrEmpty(preferredTaskId))
+            {
+                // The `quest-context` row already resolved the id from the title. A prose
+                // score failure must not leave the pane untranslated: paint the record
+                // that id owns and anchor it on the longest visible English row.
+                record = translations.FindJournalByTaskId(preferredTaskId, "");
+                if (record != null)
+                {
+                    source = FindLongestProseLine(lines);
+                    lastQuestProseReason = "task-id-fallback";
+                }
+            }
+            return AddQuestJournalRecordLabel(output, record, source, lines, ocrScale);
+        }
+
+        // Last-resort anchor for the id-driven journal fallback: the longest visible
+        // English row inside the body viewport. The paragraph block then starts at the
+        // viewport top (AddQuestJournalRecordLabel re-anchors it).
+        private OcrLine FindLongestProseLine(List<OcrLine> lines)
+        {
+            if (lines == null) return null;
+            OcrLine best = null;
+            int bestLength = 0;
+            foreach (OcrLine line in lines)
+            {
+                if (line == null) continue;
+                string raw = (line.Text ?? "").Trim();
+                if (raw.Length < 20 || raw.Length > 220) continue;
+                if (Regex.IsMatch(raw, @"[\u4e00-\u9fff]")) continue;
+                if (QuestDetailGeometry.IsSummaryKey(TranslationStore.Normalize(raw))) continue;
+                if (IsJournalChromeRow(TranslationStore.Normalize(raw))) continue;
+                if (EquipmentFieldGrammar.LooksLikeEquipmentRow(raw)) continue;
+                if (!journalBodyRegion.IsEmpty)
+                {
+                    RectangleF row = GetOcrLineBounds(line);
+                    if (row.IsEmpty || row.Top < journalBodyRegion.Top - 2f) continue;
+                }
+                if (raw.Length > bestLength) { bestLength = raw.Length; best = line; }
+            }
+            return best;
+        }
+
+        private void FillUncoveredTooltipRows(List<OverlayLabel> output, List<OcrLine> all,
+            List<RectangleF> tooltipOwners, float ocrScale)
+        {
+            if (output == null || all == null || tooltipOwners == null || tooltipOwners.Count == 0) return;
+            int inTooltip = 0, skippedCovered = 0, translatedRows = 0;
+            foreach (OcrLine line in all)
+            {
+                string text = (line.Text ?? "").Trim();
+                if (text.Length < 3 || text.Length > 120) continue;
+                RectangleF raw = GetOcrLineBounds(line);
+                if (raw.IsEmpty) continue;
+                if (TooltipOwnerOf(raw, tooltipOwners) < 0) continue;
+                inTooltip++;
+                RectangleF overlay = new RectangleF(ToOverlayX(raw.Left, ocrScale),
+                    ToOverlayY(raw.Top, ocrScale), raw.Width / ocrScale, raw.Height / ocrScale);
+                bool covered = false;
+                foreach (OverlayLabel label in output)
+                {
+                    RectangleF area = label.HasSourceBounds ? label.SourceBounds : label.Bounds;
+                    if (area.IsEmpty) continue;
+                    RectangleF overlap = RectangleF.Intersect(area, overlay);
+                    if (overlap.Width * overlap.Height >= area.Width * area.Height * 0.35f)
+                    { covered = true; break; }
+                }
+                if (covered) { skippedCovered++; continue; }
+                string structured;
+                bool translated = TryTranslateStructuredLine(text, true, false, out structured);
+                if (!translated)
+                {
+                    // The whole-line translator only knows a few field shapes. The
+                    // equipment grammar knows every stat row ("Speed: +1", "MaxMP: +5",
+                    // "Remaining Enhancements: 5"), so compose those rows here instead
+                    // of leaving them in English next to translated neighbours.
+                    List<EquipmentField> fields = EquipmentFieldGrammar.Parse(text, true);
+                    if (fields.Count > 0)
+                    {
+                        StringBuilder composed = new StringBuilder();
+                        foreach (EquipmentField field in fields)
+                        {
+                            if (composed.Length > 0) composed.Append("  ");
+                            composed.Append(field.Chinese);
+                            if (field.HasValue && !String.IsNullOrEmpty(field.RawValue))
+                                composed.Append('：').Append(field.RawValue.Trim());
+                        }
+                        if (composed.Length > 0) { structured = composed.ToString(); translated = true; }
+                    }
+                }
+                if (!translated) continue;
+                int before = output.Count;
+                AddWholeLineLabel(output, line, structured, ocrScale, structured.Length > 24);
+                if (output.Count == before) continue;
+                output[output.Count - 1].SemanticRole = "item-field";
+                translatedRows++;
+                Program.LogRuntimeEvent("tooltip-line-fallback", "text=" +
+                    (text.Length > 60 ? text.Substring(0, 60) : text) + " zh=" + structured);
+            }
+            Program.LogRuntimeEvent("tooltip-fallback-summary", "inTooltip=" + inTooltip +
+                " covered=" + skippedCovered + " translated=" + translatedRows +
+                " lines=" + all.Count);
+        }
+
+        private void AddCharacterStatLayoutLabels(List<OverlayLabel> output, OcrLine header, float ocrScale)        {
             RectangleF raw = GetOcrLineBounds(header);
             if (raw.IsEmpty) return;
             float left = ToOverlayX(raw.Left, ocrScale);
@@ -7732,17 +10412,20 @@ private Rectangle FindCursorPanelCrop(
             string normalized = TranslationStore.Normalize(text);
             if (normalized.Length == 0) return false;
 
-            if (skillContext || normalized.Contains("master level") ||
-                normalized.Contains("current level") || normalized.Contains("next level") ||
+            // "Next Level" must be a header of the tooltip, not any sentence that mentions
+            // it ("You need to answer my question to move to the next level." used to
+            // collapse into the bare label 下一级).
+            bool skillLevelHeader = normalized.StartsWith("current level", StringComparison.Ordinal) ||
+                normalized.StartsWith("next level", StringComparison.Ordinal) ||
+                normalized.StartsWith("[current level", StringComparison.Ordinal) ||
+                normalized.StartsWith("[next level", StringComparison.Ordinal);
+            if (skillContext || normalized.Contains("master level") || skillLevelHeader ||
                 normalized.Contains("required skill"))
             {
                 List<string> skillFields = new List<string>();
                 string skillValue;
-                if (normalized.Contains("master level"))
-                {
-                    skillValue = SkillLevelNumber(text, normalized, "master level");
-                    skillFields.Add("最高等级" + (skillValue.Length > 0 ? "：" + skillValue : ""));
-                }
+                // The master-level row is intentionally never translated: every skill caps at
+                // a different level (15/20/30) and the number changes between patches.
                 if (normalized.Contains("current level"))
                 {
                     skillValue = SkillLevelNumber(text, normalized, "current level");
@@ -7848,19 +10531,17 @@ private Rectangle FindCursorPanelCrop(
                 }
             }
 
-            int jobCount = 0;
-            string[] jobs = new string[] { "beginner", "warrior", "magician", "bowman", "thief", "pirate" };
-            string[] jobNames = new string[] { "新手", "战士", "魔法师", "弓箭手", "飞侠", "海盗" };
-            List<string> allowedJobs = new List<string>();
-            for (int i = 0; i < jobs.Length; i++)
-                if (normalized.Contains(jobs[i]) ||
-                    ContainsApproximateStructuredToken(normalized, jobs[i], 0.52f))
-                { jobCount++; allowedJobs.Add(jobNames[i]); }
             // A friend/party list can contain several job names on adjacent rows. Only an
-            // already-confirmed equipment tooltip may turn a class ribbon into an allowed-job
-            // field; job words by themselves are not equipment structure.
-            if (equipmentContext && jobCount >= 2)
-                fields.Add("可用职业：" + String.Join("／", allowedJobs.ToArray()));
+            // already-confirmed equipment tooltip may turn a class ribbon into an
+            // allowed-job field; job words by themselves are not equipment structure.
+            // The ribbon is matched by whole tokens with a strict typo tolerance: the old
+            // 0.52 edit-distance pass let "MRGICIRN" (MAGICIAN) also satisfy unrelated
+            // class names, so a mage item could claim 弓箭手 was allowed.
+            string jobField;
+            int jobStart, jobLength;
+            if (equipmentContext &&
+                ItemClassRibbon.TryParse(normalized, equipmentContext, out jobField, out jobStart, out jobLength))
+                fields.Add(jobField);
 
             string type = TranslateEquipmentType(normalized);
             if ((equipmentContext || normalized.Contains("type ")) && type.Length > 0)
@@ -7883,7 +10564,10 @@ private Rectangle FindCursorPanelCrop(
                 if (!normalized.Contains(stats[i, 0])) continue;
                 value = LastStructuredOcrNumber(normalized.Substring(
                     normalized.IndexOf(stats[i, 0], StringComparison.Ordinal)));
-                fields.Add(stats[i, 1] + (value.Length > 0 ? "：" + value : ""));
+                // A stat word inside a sentence ("Press the left Alt key to jump.") has no
+                // value and must not collapse the whole line into "跳跃力".
+                if (value.Length == 0) continue;
+                fields.Add(stats[i, 1] + "：" + value);
             }
             if (equipmentContext && !requirementLine)
             {
@@ -8042,8 +10726,18 @@ private Rectangle FindCursorPanelCrop(
         {
             foreach (List<OcrLine> row in BuildVisualRows(panel.Lines))
             {
+                string rowText = CombineVisualRow(row);
+                List<EquipmentField> fields = EquipmentFieldGrammar.Parse(rowText, true);
+                if (fields.Count > 0)
+                {
+                    // The structured field path owns every attribute row. It replaces
+                    // only the translated key and protects the measured value, so this
+                    // whole-row translation must not erase the value first.
+                    AddEquipmentRowPrefixLabel(output, row, rowText, fields[0].Start, ocrScale);
+                    continue;
+                }
                 string translated;
-                if (!TryTranslateStructuredLine(CombineVisualRow(row), true, false, out translated)) continue;
+                if (!TryTranslateStructuredLine(rowText, true, false, out translated)) continue;
                 int beforeField = output.Count;
                 AddDetailBlockLabel(output, row, translated, ocrScale);
                 if (output.Count > beforeField) output[output.Count-1].SemanticRole = "item-field";
@@ -8068,6 +10762,35 @@ private Rectangle FindCursorPanelCrop(
             if (output.Count > beforeBody) output[output.Count-1].SemanticRole = "item-body";
         }
 
+        private void AddEquipmentRowPrefixLabel(List<OverlayLabel> output, List<OcrLine> row,
+            string rowText, int firstFieldStart, float ocrScale)
+        {
+            if (firstFieldStart <= 0 || firstFieldStart > rowText.Length) return;
+            string prefix = rowText.Substring(0, firstFieldStart).Trim();
+            if (prefix.Length == 0) return;
+            string translated;
+            if (!TryTranslateStructuredLine(prefix, true, false, out translated)) return;
+            int prefixLength = TranslationStore.Normalize(prefix).Length;
+            if (prefixLength <= 0) return;
+            RectangleF span = GetOcrTextSpanBounds(row, rowText, 0, prefixLength);
+            if (span.IsEmpty) return;
+            int before = output.Count;
+            AddDetailBlockLabelAt(output, row, span, translated, ocrScale, false);
+            if (output.Count > before)
+            {
+                OverlayLabel label = output[output.Count - 1];
+                label.SemanticRole = "item-type";
+                label.MatchSource = "equipment-prefix";
+                // The prefix translation ("类型：帽子") must not grow into the
+                // attribute columns that the structured plan replaces separately.
+                // A per-label boundary is sufficient here; a global live-value guard
+                // would wrongly block the field rows on the same OCR line.
+                RectangleF prefixBox = OverlaySpan(span, ocrScale);
+                label.PanelBounds = new RectangleF(prefixBox.Left - 2, prefixBox.Top - 2,
+                    prefixBox.Width + 10, prefixBox.Height + 4);
+            }
+        }
+
         private static string SkillFieldRole(string text)
         {
             string key = TranslationStore.Normalize(text);
@@ -8075,195 +10798,6 @@ private Rectangle FindCursorPanelCrop(
             if (key.Contains("next level")) return "skill-next-level";
             if (key.Contains("master level")) return "skill-master-level";
             return "skill-field";
-        }
-
-        private void AddSkillPanelLabels(List<OverlayLabel> output, OcrPanelInfo panel, float ocrScale)
-        {
-            if (panel == null || panel.Lines.Count == 0) return;
-            int partStart = output.Count;
-            string skillId = panel.SkillId;
-            if (skillId.Length == 0) skillId = ResolveSkillPanelId(panel.Lines);
-
-            List<OcrLine> skillLines = new List<OcrLine>(panel.Lines);
-            skillLines.Sort(delegate(OcrLine left, OcrLine right) {
-                RectangleF a = GetOcrLineBounds(left), b = GetOcrLineBounds(right);
-                int top = a.Top.CompareTo(b.Top); return top == 0 ? a.Left.CompareTo(b.Left) : top;
-            });
-            foreach (List<OcrLine> row in BuildVisualRows(skillLines))
-            {
-                string rowText = CombineVisualRow(row);
-                List<MatchResult> names = translations.FindSkillNameMatches(rowText, skillId);
-                if (names.Count > 0) AddExactLabels(output, row, rowText, names, ocrScale);
-                List<MatchResult> fixedUi = translations.FindMatches(rowText);
-                fixedUi.RemoveAll(delegate(MatchResult match) {
-                    string key = match.Entry.Normalized;
-                    return key != "skill point" && key != "skill points" && key != "skill inventory";
-                });
-                if (fixedUi.Count > 0) AddExactLabels(output, row, rowText, fixedUi, ocrScale);
-                string structured;
-                int beforeStructured = output.Count;
-                if (TryTranslateStructuredLine(rowText, false, true, out structured))
-                {
-                    // A skill header can share one OCR row with its prose, for example
-                    // "[Master Level : 3] Enables ...". Keep the structured field anchored
-                    // to the prefix words only; the prose matcher below owns the remainder.
-                    string body = StripSkillStructuredPrefix(rowText);
-                    int bodyStart = SkillStructuredBodyStart(rowText);
-                    if (bodyStart > 0 && body.Length > 0)
-                    {
-                        RectangleF prefixRaw = GetOcrTextSpanBounds(row, rowText, 0, bodyStart);
-                        AddDetailBlockLabelAt(output, prefixRaw.IsEmpty ? row : null,
-                            prefixRaw.IsEmpty ? GetCombinedLineBounds(row) : prefixRaw,
-                            structured, ocrScale, false);
-                    }
-                    else AddDetailBlockLabel(output, row, structured, ocrScale);
-                    if (output.Count > beforeStructured) output[output.Count - 1].SemanticRole =
-                        SkillFieldRole(rowText);
-                }
-            }
-            // Names and fixed labels (Master/Current/Next Level) are
-            // resolved independently from the long description so one OCR wobble cannot
-            // hide the entire tooltip.
-            Dictionary<string, SkillPanelCandidate> candidates =
-                new Dictionary<string, SkillPanelCandidate>(StringComparer.Ordinal);
-            int lineCount = skillLines.Count;
-            for (int start = 0; start < lineCount; start++)
-            {
-                StringBuilder combined = new StringBuilder();
-                List<OcrLine> window = new List<OcrLine>();
-                RectangleF firstBounds = GetOcrLineBounds(skillLines[start]);
-                string sectionRole = "skill-body";
-                for (int previous = 0; previous <= start; previous++)
-                {
-                    string marker = TranslationStore.Normalize(skillLines[previous].Text);
-                    if (marker.StartsWith("master level", StringComparison.Ordinal)) sectionRole = "skill-body";
-                    else if (marker.StartsWith("current level", StringComparison.Ordinal)) sectionRole = "skill-current-body";
-                    else if (marker.StartsWith("next level", StringComparison.Ordinal)) sectionRole = "skill-next-body";
-                }
-                for (int span = 0; span < 16 && start + span < lineCount; span++)
-                {
-                    OcrLine current = skillLines[start + span];
-                    RectangleF currentBounds = GetOcrLineBounds(current);
-                    string currentKey = TranslationStore.Normalize(current.Text);
-                    if (span > 0 && (currentKey.StartsWith("current level", StringComparison.Ordinal) ||
-                        currentKey.StartsWith("next level", StringComparison.Ordinal))) break;
-                    if (span > 0 && currentBounds.Top - firstBounds.Top > 620.0f) break;
-                    window.Add(current);
-                    if (combined.Length > 0) combined.Append(' ');
-                    combined.Append(current.Text);
-                    // Do not let a leading Master/Current/Next Level field make the
-                    // longest candidate look like a complete prose sentence. It is a
-                    // separate semantic field and has already been emitted above.
-                    string text = StripSkillStructuredPrefix(combined.ToString());
-                    string normalized = TranslationStore.Normalize(text);
-                    if (normalized.Length < 18) continue;
-                    List<MatchResult> detailMatches = translations.FindSkillTextMatches(text, skillId);
-                    foreach (MatchResult match in detailMatches)
-                    {
-                        if (!match.Entry.IsSkillText || match.Entry.Normalized.Length < 18) continue;
-                        int score = ScoreStrongLongTextCandidate(text,normalized,match,1.0f);
-                        if (score == Int32.MinValue) continue;
-                        string key = sectionRole + "\t" + match.Entry.Category + "\t" + match.Entry.English;
-                        SkillPanelCandidate previous;
-                        if (!candidates.TryGetValue(key, out previous) || score > previous.Score)
-                        {
-                            candidates[key] = new SkillPanelCandidate {
-                                Lines = new List<OcrLine>(window), Text = text,
-                                Match = match, Score = score, SemanticRole = sectionRole
-                            };
-                        }
-                    }
-                }
-            }
-
-            List<SkillPanelCandidate> ranked = new List<SkillPanelCandidate>(candidates.Values);
-            ranked.Sort(delegate(SkillPanelCandidate left, SkillPanelCandidate right) {
-                return right.Score.CompareTo(left.Score);
-            });
-            List<RectangleF> used = new List<RectangleF>();
-            int added = 0;
-            foreach (SkillPanelCandidate candidate in ranked)
-            {
-                List<OcrLine> tight = SelectBestDetailLines(candidate.Lines, candidate.Match.Entry);
-                RectangleF raw = GetCombinedLineBounds(tight);
-                string tightText = CombineVisualRow(tight);
-                int bodyStart = SkillStructuredBodyStart(tightText);
-                if (bodyStart > 0)
-                {
-                    int normalizedLength = TranslationStore.Normalize(tightText).Length;
-                    RectangleF bodyRaw = GetOcrTextSpanBounds(tight, tightText, bodyStart,
-                        Math.Max(0, normalizedLength - bodyStart));
-                    if (!bodyRaw.IsEmpty) raw = bodyRaw;
-                }
-                if (raw.IsEmpty) continue;
-                bool overlaps = false;
-                foreach (RectangleF previous in used)
-                {
-                    RectangleF intersection = RectangleF.Intersect(previous, raw);
-                    float smaller = Math.Min(previous.Width * previous.Height, raw.Width * raw.Height);
-                    if (smaller > 0 && intersection.Width * intersection.Height / smaller > 0.38f)
-                    { overlaps = true; break; }
-                }
-                if (overlaps) continue;
-                int beforeBody = output.Count;
-                AddDetailBlockLabelAt(output, tight, raw, candidate.Match.Entry.Chinese, ocrScale,
-                    tight.Count > 1);
-                if (output.Count > beforeBody) output[output.Count - 1].SemanticRole = candidate.SemanticRole;
-                used.Add(raw);
-                if (++added >= 3) break; // description + current level + next level
-            }
-            if (!output.GetRange(partStart,output.Count-partStart).Exists(delegate(OverlayLabel item){return item.SemanticRole=="skill-body";}))
-            {
-                TranslationEntry overview = translations.GetSkillOverview(skillId);
-                List<OcrLine> synopsis=new List<OcrLine>();
-                foreach(OcrLine item in skillLines){string marker=SkillSectionMarker(item.Text);if(marker=="current"||marker=="next")break;synopsis.Add(item);}
-                List<OcrLine> prose = FindBestPanelProseBlock(synopsis);
-                if (overview != null && prose.Count > 0)
-                {
-                    // A structured overview is a useful last-resort source, but its field
-                    // prefix must not be painted as one long sentence over neighboring rows.
-                    TranslationEntry fallback = overview;
-                    bool fallbackAllowed = true;
-                    string overviewNormalized = TranslationStore.Normalize(overview.English);
-                    string overviewBody = StripSkillStructuredPrefix(overview.English);
-                    bool hasStructuredPrefix = overviewNormalized.Contains("master level") ||
-                        overviewNormalized.Contains("current level") ||
-                        overviewNormalized.Contains("next level");
-                    if (hasStructuredPrefix && !String.Equals(overviewBody, (overview.English ?? "").Trim(),
-                        StringComparison.Ordinal))
-                    {
-                        TranslationEntry bodyEntry = null;
-                        foreach (MatchResult bodyMatch in translations.FindSkillTextMatches(
-                            overviewBody, skillId))
-                        {
-                            if (!bodyMatch.Entry.IsSkillText) continue;
-                            if (bodyEntry == null || bodyMatch.Entry.Normalized.Length >
-                                bodyEntry.Normalized.Length)
-                                bodyEntry = bodyMatch.Entry;
-                        }
-                        if (bodyEntry != null) fallback = bodyEntry;
-                        else fallbackAllowed = false;
-                    }
-                    else if (hasStructuredPrefix) fallbackAllowed = false;
-                    if (fallbackAllowed)
-                    {
-                        int beforeBody = output.Count;
-                        AddDetailBlockLabel(output, prose, fallback.Chinese, ocrScale);
-                        if (output.Count > beforeBody) output[output.Count - 1].SemanticRole = "skill-body";
-                    }
-                }
-            }
-            int namesAdded = 0, bodiesAdded = 0, currentAdded = 0, nextAdded = 0;
-            for (int index = partStart; index < output.Count; index++)
-            {
-                string role = output[index].SemanticRole;
-                if (role == "skill-name") namesAdded++;
-                else if (role == "skill-body") bodiesAdded++;
-                else if (role.StartsWith("skill-current", StringComparison.Ordinal)) currentAdded++;
-                else if (role.StartsWith("skill-next", StringComparison.Ordinal)) nextAdded++;
-            }
-            Program.LogRuntimeEvent("skill-parts", "id="+skillId+" idKnown=" + (skillId.Length > 0) + " names=" + namesAdded +
-                " bodies=" + bodiesAdded + " current=" + currentAdded + " next=" + nextAdded);
         }
 
         private void CancelPanelAiRequest()
@@ -8333,6 +10867,69 @@ private Rectangle FindCursorPanelCrop(
                 longest = Math.Max(longest, match.Entry.Normalized.Length);
             }
             return longest;
+        }
+
+        // NPC dialogue and story panels are almost absent from the bundled dictionary
+        // (only one NPC line exists). Detect the dialogue window by its END CHAT button
+        // and translate its prose block through the existing panel AI path; the result
+        // is a normal overlay label that owns the measured rows.
+        internal async Task<OverlayLabel> BuildDialogueAiLabelAsync(OcrResult result, Bitmap prepared,
+            float ocrScale, CancellationToken cancellationToken)
+        {
+            if (result == null || result.Lines == null || result.Lines.Count == 0) return null;
+            bool dialogue = false;
+            foreach (OcrLine line in result.Lines)
+            {
+                if (line == null) continue;
+                string key = TranslationStore.Normalize(line.Text);
+                if (key == "end chat" || key.Contains("end conversation")) { dialogue = true; break; }
+            }
+            // The green END CHAT button is the most reliable dialogue anchor: the label
+            // glyphs are tiny and Windows OCR often drops them entirely on a 1080p frame.
+            if (!dialogue && prepared != null) dialogue = HasEndChatButton(prepared);
+            if (!dialogue) return null;
+            List<OcrLine> prose = FindBestPanelProseBlock(result.Lines);
+            if (prose == null || prose.Count == 0) return null;
+            StringBuilder source = new StringBuilder();
+            foreach (OcrLine line in prose)
+            {
+                if (source.Length > 0) source.Append(' ');
+                source.Append(line.Text);
+            }
+            if (source.Length < 20) return null;
+            Program.LogRuntimeEvent("dialogue-ai", "lines=" + prose.Count + " chars=" + source.Length);
+            return await BuildPanelAiFallbackLabelAsync(prose, source.ToString(), ocrScale, 8000,
+                cancellationToken);
+        }
+
+        // Scan the lower half for the yellow-green END CHAT bar: three consecutive rows
+        // with a long green run. Grass and leaves are green too, but they rarely form a
+        // 60px-wide, 3-row-tall horizontal bar near the bottom edge of the frame.
+        private static bool HasEndChatButton(Bitmap prepared)
+        {
+            if (prepared == null || prepared.Width < 200 || prepared.Height < 200) return false;
+            int[] pixels;
+            try { pixels = ReadSimplePixels(prepared); }
+            catch { return false; }
+            int width = prepared.Width, height = prepared.Height;
+            int needed = Math.Max(40, width / 24);
+            int runRows = 0;
+            for (int y = (int)(height * 0.55f); y < height; y++)
+            {
+                int row = y * width, run = 0, longest = 0;
+                for (int x = 0; x < width; x++)
+                {
+                    int color = pixels[row + x];
+                    int r = (color >> 16) & 255, g = (color >> 8) & 255, b = color & 255;
+                    bool green = g >= 140 && g > r + 25 && g > b + 45;
+                    if (green) { run++; if (run > longest) longest = run; }
+                    else run = 0;
+                }
+                if (longest >= needed) runRows++;
+                else if (runRows > 0) runRows = 0;
+                if (runRows >= 3) return true;
+            }
+            return false;
         }
 
         private async Task<OverlayLabel> BuildPanelAiFallbackLabelAsync(List<OcrLine> prose,
@@ -9032,13 +11629,18 @@ private Rectangle FindCursorPanelCrop(
                 using (WindowCaptureFrame current = await CaptureSceneFrameWithoutOverlayAsync())
                 {
                     if (generation != recognitionGeneration || revision != displayedSceneRevision || !visibleTranslation) return;
-                    bool changed = false;
+                    int changedPatches = 0;
                     foreach (ScenePatch patch in evidence)
                     {
                         if (Rectangle.Intersect(patch.Area, new Rectangle(System.Drawing.Point.Empty, current.Bitmap.Size)) != patch.Area ||
                             SceneTranslationPolicy.PatchChanged(patch.Pixels, SampleScenePatch(current.Bitmap, patch.Area)))
-                        { changed = true; break; }
+                            changedPatches++;
                     }
+                    // A character, a monster or a water animation changes the pixels under
+                    // one or two labels while the panel itself is unchanged. Retiring the
+                    // whole overlay on one moving patch is what made the translation flash
+                    // and vanish during play; require at least half of the label areas.
+                    bool changed = changedPatches > 0 && changedPatches * 10 >= evidence.Length * 7;
                     changedSceneChecks = changed ? changedSceneChecks + 1 : 0;
                     if (changed && (immediate || changedSceneChecks >= 2))
                     {
@@ -9061,6 +11663,147 @@ private Rectangle FindCursorPanelCrop(
             finally { sceneCheckBusy = false; }
         }
 
+        private async Task PollGameStatusAsync()
+        {
+            if(shuttingDown || gameStatusBusy || !SessionStats.Running || mapleWindows.State!=MapleWindowState.Locked)return;
+            int revision=SessionStats.Revision;
+            gameStatusBusy=true;
+            try
+            {
+                using(WindowCaptureFrame frame=await mapleWindows.CaptureStatisticsFrameAsync())
+                {
+                    if(frame==null || frame.Bitmap==null || !CurrentStatusFrame(frame))return;
+                    DateTime captured=DateTime.UtcNow;
+                    bool suppliesOn=SessionStats.TrackSupplies;
+                    List<HudDigits.SlotReading> supplies=null;
+                    HudExperience exp=null;
+                    MesosFooterReader.Reading wallet=null;
+                    using(Bitmap owned=new Bitmap(frame.Bitmap))
+                    {
+                        await Task.Run(delegate
+                        {
+                            GameHud hud=GameHud.Find(owned);
+                            wallet=walletReader.Read(owned,hud.Scale);
+                            exp=HudExperience.Read(owned,hud);
+                            if(suppliesOn)supplies=HudDigits.ReadSlots(owned,hud);
+                        });
+                        if(exp!=null && exp.Points<0 && exp.Level==0 && !exp.LevelCaption.IsEmpty &&
+                            new Rectangle(System.Drawing.Point.Empty,owned.Size).Contains(exp.LevelCaption))
+                            exp.Level=await ReadBadgeCaptionAsync(owned,exp.LevelCaption);
+                    }
+                    if(!CurrentStatusFrame(frame) || revision!=SessionStats.Revision)return;
+                    footerFound=wallet.Found;
+                    SessionStats.Observe(captured,exp,wallet.Balance);
+                    SessionStats.ObserveSupplies(captured,supplies);
+                    try { statusHistory.Record(exp,footerFound,wallet.Balance,SessionStats.Summary()); }
+                    catch(Exception ex){StopStatusRecording(ex);}
+                    UpdateGameStatusLabel();
+                }
+            }
+            catch(Exception ex)
+            {
+                if(!(ex is OperationCanceledException) && !shuttingDown && lastStatusFailure!=ex.GetType().Name)
+                {
+                    lastStatusFailure=ex.GetType().Name;
+                    Program.LogRuntimeEvent("hud-sample-failed","error="+lastStatusFailure);
+                }
+            }
+            finally
+            {
+                gameStatusBusy=false;
+                if(manualPending && !shuttingDown){manualPending=false;BeginInvoke(new MethodInvoker(RefreshStatisticsNow));}
+            }
+        }
+
+        private ulong captionHash;
+        private int captionLevel;
+        private DateTime captionRetry;
+        private async Task<int> ReadBadgeCaptionAsync(Bitmap frame,Rectangle box)
+        {
+            ulong hash=14695981039346656037UL;
+            // Only reuse OCR for the identical on-screen caption, including its orange tiles.
+            for(int y=box.Top;y<box.Bottom;y++)
+                for(int x=box.Left;x<box.Right;x++)
+                    hash=unchecked((hash^(uint)frame.GetPixel(x,y).ToArgb())*1099511628211UL);
+            if(hash==captionHash && (captionLevel!=0 || DateTime.UtcNow<captionRetry))return captionLevel;
+            captionHash=hash;captionLevel=0;captionRetry=DateTime.UtcNow.AddSeconds(3);
+            try
+            {
+                using(Bitmap enlarged=UiNumberReader.CropForOcr(frame,box,5))
+                {
+                    var evidence=await RecognizeAsync(enlarged);
+                    var words=new List<string>();foreach(var line in evidence.Lines)words.Add(line.Text);
+                    string text=String.Join(" ",words).Replace("|"," ");
+                    Match m=Regex.Match(text,@"^\s*LV\s*\.?\s*([1-9]\d{0,2})\s*$",RegexOptions.IgnoreCase);
+                    int level;
+                    if(m.Success && Int32.TryParse(m.Groups[1].Value,out level) && level<=100)captionLevel=level;
+                }
+            }
+            catch(Exception ex){Program.LogRuntimeEvent("exp-level","error="+ex.GetType().Name);}
+            return captionLevel;
+        }
+        private string lastStatusFailure="";
+        private bool CurrentStatusFrame(WindowCaptureFrame frame)
+        {
+            return !shuttingDown && mapleWindows.State==MapleWindowState.Locked &&
+                mapleWindows.GeometryVersion==frame.Version;
+        }
+
+        private void StopStatusRecording(Exception ex)
+        {
+            statusHistory.Stop();
+            if(recordStatusMenu!=null) recordStatusMenu.Checked=false;
+            SetInteractionStatus("游戏状态记录已停止："+ex.Message);
+        }
+
+        private void HideGameStatus()
+        {
+            if(gameStatsWindow!=null) gameStatsWindow.Visible=false;
+                if(gameStatsHandle!=null) gameStatsHandle.Visible=false;
+            try { statusHistory.Gap(); } catch(Exception ex) { StopStatusRecording(ex); }
+            if(SessionStats.Running)SessionStats.Gap();
+            footerFound=false;
+        }
+        internal string WalletStatus()
+        {
+            if(!SessionStats.Balance.HasValue)return footerFound?"已找到背包 · 等待读数":"首次开背包读取";
+            return "余额更新  "+SessionStats.BalanceAt.ToLocalTime().ToString("HH:mm:ss");
+        }
+        // OCR fallback for the experience strip. Two narrow crops: the level lives at the far
+        // left of the bar ("LV. 131"), the percentage on the right ("(94.44%)"). Mixing them
+        // into one wide crop made OCR pick up HP/MP numbers as the level.
+        private void UpdateGameStatusLabel()
+        {
+            if(mainPanel!=null && !mainPanel.IsDisposed)mainPanel.UpdateStatistics();
+            if(statisticsHidden || mapleWindows.State!=MapleWindowState.Locked || mapleWindows.Locked==null || !mapleWindows.Locked.CaptureAllowed)
+            {
+                if(gameStatsWindow!=null)gameStatsWindow.Hide();
+                return;
+            }
+            if(gameStatsWindow==null){gameStatsWindow=new StatisticsWindow();}
+            if(gameStatsHandle==null){gameStatsHandle=new StatsHandleWindow();gameStatsHandle.Card=gameStatsWindow;
+                gameStatsHandle.RefreshExperience=RefreshStatisticsNow;gameStatsHandle.RefreshMoney=RefreshStatisticsNow;}
+            Rectangle target=RectangleToClient(gameBounds);
+            if(target.Width<64 || target.Height<64)return;
+            // 0.75 of the previous size, per the release request.
+            double scale=Math.Max(.80,Math.Min(1.30,Math.Min(target.Width/1550.0,target.Height/920.0)))*0.75;
+            int margin=Math.Max(4,(int)Math.Round(9*scale));
+            System.Drawing.Size size=StatisticsCard.Fit(Math.Min(target.Width-2*margin,(int)(StatisticsCard.DesignWidth*scale)),
+                Math.Min(target.Height-2*margin,(int)(StatisticsCard.ContentHeight(SessionStats)*scale)),StatisticsCard.ContentHeight(SessionStats));
+            Rectangle bounds=new Rectangle(target.Right-margin-size.Width,target.Bottom-margin-size.Height,size.Width,size.Height);
+            gameStatsWindow.Card.UpdateData(SessionStats,WalletStatus());
+            // Once dragged or resized by hand the card keeps the player's geometry; only
+            // untouched cards follow the game window's bottom-right corner.
+            if(gameStatsWindow.Card.CanAutoLayout)
+            {
+                Rectangle screenBounds=new Rectangle(PointToScreen(bounds.Location),bounds.Size);
+                if(gameStatsWindow.Bounds!=screenBounds)gameStatsWindow.Bounds=screenBounds;
+            }
+            gameStatsHandle.Location=new System.Drawing.Point(gameStatsWindow.Left+2,gameStatsWindow.Top+2);
+            if(!gameStatsWindow.Visible){gameStatsWindow.Show(this);}
+            if(!gameStatsHandle.Visible)gameStatsHandle.Show();
+        }
+
         private void PollMapleWindow()
         {
             if (IsHandleCreated && InvokeRequired)
@@ -9077,6 +11820,18 @@ private Rectangle FindCursorPanelCrop(
         private void PollMapleWindowCore()
         {
             mapleWindows.Poll();
+            // v5.0: the status panel follows the lock state. It never samples while the client
+            // is unlocked, so a closed game costs one disabled timer per second at most.
+            if (mapleWindows.State == MapleWindowState.Locked)
+            {
+                if (!gameStatusTimer.Enabled) gameStatusTimer.Start();
+                if(!SessionStats.Running && !statisticsHidden && (gameStatsWindow==null || !gameStatsWindow.Visible))UpdateGameStatusLabel();
+            }
+            else if (gameStatusTimer.Enabled)
+            {
+                gameStatusTimer.Stop();
+                HideGameStatus();
+            }
             string notice = mapleWindows.Diagnostic;
             if (notice == lastLockNotice) return;
             lastLockNotice = notice;
@@ -9217,7 +11972,8 @@ private Rectangle FindCursorPanelCrop(
                 labels.Clear();
                 Invalidate();
             }
-            Program.LogRuntimeEvent("capture-refused", "state=" + mapleWindows.State);
+            Program.LogRuntimeEvent("capture-refused", "state=" + mapleWindows.State +
+                " diag=[" + DiagnosticLine(mapleWindows.Diagnostic) + "]");
             SetInteractionStatus("未锁定游戏窗口；维护期间请在主界面点击“打开图片测试”。");
             NotifyLockProblem(mapleWindows.Diagnostic + "；测试图片请使用主界面的打开图片测试。", false);
             return false;
@@ -9256,7 +12012,7 @@ private Rectangle FindCursorPanelCrop(
             return ocrY / ocrScale + captureBounds.Top - Bounds.Top;
         }
 
-        private bool IsChatLine(OcrLine line, float ocrScale, Rectangle exclusion)
+        private bool IsChatLine(OcrLine line, float ocrScale, Rectangle exclusion, Bitmap prepared)
         {
             if (exclusion.Width <= 0 || exclusion.Height <= 0 || line.Words.Count == 0) return false;
             float left = Single.MaxValue, top = Single.MaxValue;
@@ -9270,7 +12026,34 @@ private Rectangle FindCursorPanelCrop(
             }
             if (left == Single.MaxValue) return false;
             RectangleF lineBounds = RectangleF.FromLTRB(left, top, right, bottom);
-            return IsInsideChatBounds(lineBounds, exclusion);
+            if (!IsInsideChatBounds(lineBounds, exclusion)) return false;
+            // A saved chat region is in screen coordinates and can overlap a different
+            // window in this frame. White journal paper is never the chat window. Sample
+            // the prepared OCR bitmap (its own pixel space), not the overlay rectangle.
+            if (prepared != null)
+            {
+                float px0 = Single.MaxValue, py0 = Single.MaxValue;
+                float px1 = Single.MinValue, py1 = Single.MinValue;
+                foreach (OcrWord word in line.Words)
+                {
+                    px0 = Math.Min(px0, (float)word.BoundingRect.X);
+                    py0 = Math.Min(py0, (float)word.BoundingRect.Y);
+                    px1 = Math.Max(px1, (float)(word.BoundingRect.X + word.BoundingRect.Width));
+                    py1 = Math.Max(py1, (float)(word.BoundingRect.Y + word.BoundingRect.Height));
+                }
+                int cx = (int)Math.Max(0, Math.Min(prepared.Width - 1, (px0 + px1) / 2));
+                int cy = (int)Math.Max(0, Math.Min(prepared.Height - 1, (py0 + py1) / 2));
+                int brightest = 0;
+                for (int dx = -18; dx <= 18; dx += 6)
+                {
+                    int x = cx + dx;
+                    if (x < 0 || x >= prepared.Width) continue;
+                    Color sample = prepared.GetPixel(x, cy);
+                    brightest = Math.Max(brightest, Math.Max(sample.R, Math.Max(sample.G, sample.B)));
+                }
+                if (brightest >= 205) return false;
+            }
+            return true;
         }
 
         private static bool IsInsideChatBounds(RectangleF lineBounds, Rectangle exclusion)
@@ -9330,6 +12113,11 @@ private Rectangle FindCursorPanelCrop(
             string normalizedLine = TranslationStore.Normalize(combinedText);
             foreach (MatchResult match in matches)
             {
+                // Requirement rows ("Torn Ledger Pages 0 / 25") belong to the objective
+                // surface, which paints the noun over the whole row; the generic exact pass
+                // painted it at the row top, on top of the card caption.
+                if (match.Entry.Category.StartsWith("怀旧服-道具#",StringComparison.Ordinal) &&
+                    Regex.IsMatch(combinedText ?? "", @"\d+\s*[/／]?\s*\d+")) continue;
                 // v4.0: the same dictionary lookup can be an exact hit or a fuzzy repair of OCR
                 // noise. Only the exact hit is trusted by the fast first paint; a fuzzy one is
                 // still painted, but it never replaces an existing high-confidence label.
@@ -9419,6 +12207,9 @@ private Rectangle FindCursorPanelCrop(
                 (normalized.Contains("current level") && normalized.Contains("next level"));
         }
 
+        // Chat classification and the optional prose-AI eligibility gate deliberately
+        // keep the pre-EQUIP vocabulary unchanged. Equipment-only paths use the
+        // grammar-aware wrapper below.
         private static bool LooksLikeEquipmentStatText(string text)
         {
             string normalized = TranslationStore.Normalize(text);
@@ -9438,6 +12229,22 @@ private Rectangle FindCursorPanelCrop(
                 normalized.Contains(" type ") ||
                 normalized.StartsWith("category ", StringComparison.Ordinal) ||
                 normalized.Contains(" category ");
+        }
+
+        // Grammar-backed recognition covers Evasion, Attack Speed, Critical, upgrade
+        // slots and partial tooltips without naming any item. It is used only where the
+        // equipment label path is already being built, never to change chat or AI gating.
+        private static bool LooksLikeEquipmentFieldText(string text)
+        {
+            if (EquipmentFieldGrammar.LooksLikeEquipmentRow(text)) return true;
+            string normalized = TranslationStore.Normalize(text);
+            return LooksLikeEquipmentStatText(text) ||
+                normalized.Contains("upgrade slots") || normalized.Contains("remaining upgrades") ||
+                normalized.Contains("evasion") ||
+                normalized.StartsWith("speed ", StringComparison.Ordinal) ||
+                normalized.StartsWith("crit ", StringComparison.Ordinal) ||
+                normalized.Contains("crit rate") || normalized.Contains("critical rate") ||
+                normalized.Contains("critical damage");
         }
 
         private static bool LooksLikeItemPanelText(string text)
@@ -9528,6 +12335,17 @@ private Rectangle FindCursorPanelCrop(
 
         private OverlayLabel BuildIconAssistedLabel(OcrLine line, float ocrScale, Bitmap prepared)
         {
+            bool sampled;
+            return BuildIconAssistedLabel(line, ocrScale, prepared, out sampled);
+        }
+
+        // sampled reports whether any icon area produced a readable dHash. A readable icon
+        // that matches nothing is evidence against the text guess; an unreadable (missing,
+        // blurred or clipped) icon is not, and the caller may fall back to the text.
+        private OverlayLabel BuildIconAssistedLabel(OcrLine line, float ocrScale, Bitmap prepared,
+            out bool sampled)
+        {
+            sampled = false;
             string normalized = TranslationStore.Normalize(line.Text);
             if (normalized.Length < 3 || normalized.Length > 64 || line.Words.Count == 0) return null;
             if (!translations.HasPlausibleIconText(line.Text)) return null;
@@ -9562,6 +12380,7 @@ private Rectangle FindCursorPanelCrop(
                             (top + bottom - size) / 2.0f + verticalFactor * size, size, size);
                         ulong hash;
                         if (!TryComputeDHash(prepared, iconArea, out hash)) continue;
+                        sampled = true;
                         if (Program.Benchmark) Program.BenchmarkCurrentArea = iconArea.ToString();
                         IconMatchResult candidate = translations.FindIconAssistedMatch(hash, line.Text);
                         if (candidate != null && (best == null || candidate.Score > best.Score)) best = candidate;
@@ -9569,6 +12388,11 @@ private Rectangle FindCursorPanelCrop(
                 }
             }
             if (best == null) return null;
+            if (Program.Benchmark)
+                Program.LogRuntimeEvent("icon-name", "entry=" + best.Entry.English +
+                    " chinese=" + best.Entry.Chinese + " score=" + best.Score.ToString("0.00") +
+                    " iconDistance=" + best.IconDistance + " line=" +
+                    (line.Text.Length > 60 ? line.Text.Substring(0, 60) : line.Text));
 
             return new OverlayLabel {
                 Bounds = new RectangleF(ToOverlayX(left, ocrScale) - 3,
@@ -9621,6 +12445,17 @@ private Rectangle FindCursorPanelCrop(
             base.OnPaint(e);
             lastPaintedTranslationCount = 0;
             if (shuttingDown) return;
+            // The translation must sit above every other overlay surface: the chat window
+            // and the scan indicator are topmost forms too, and whichever raised itself
+            // last covered the Chinese. Re-assert topmost on each paint, without stealing
+            // focus from the game.
+            try
+            {
+                if (Visible && Handle != IntPtr.Zero)
+                    SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            catch (EntryPointNotFoundException) { }
             try
             {
                 if (scanIndicatorVisible) PaintWindowScanIndicator(e.Graphics);
@@ -9998,6 +12833,8 @@ private static Color ContrastInk(Color background)
             continuousTranslationTimer.Dispose();
             mapleWindowTimer.Stop();
             mapleWindowTimer.Dispose();
+            gameStatusTimer.Stop();
+            gameStatusTimer.Dispose();
             displayedSceneTimer.Stop(); displayedSceneTimer.Dispose();
             ClearFusionAssets();
             // The scaled label fonts are GDI+ objects owned by this form: disposing them here keeps

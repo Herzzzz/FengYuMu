@@ -7,6 +7,9 @@ function Get-BuildInputs([string]$RepositoryRoot = $script:BuildEvidenceRoot) {
             [pscustomobject]@{ path = 'src/' + $_.Name; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
         })
     if ($inputs.Count -eq 0) { throw '未找到构建输入' }
+    foreach ($name in 'assets/NotoSansSC-subset.ttf','assets/NotoSansKR-ascii.ttf','src/MapleLeafIcon.png','assets/mesos-footer.png','assets/inventory-titlebar.png','assets/hud-potion-icons.png','assets/Microsoft.Web.WebView2.Core.dll','assets/equipment-ocr.zip','assets/equipment-ocr.html','assets/equipment-ocr.js') {
+        $inputs += [pscustomobject]@{ path = $name; sha256 = (Get-FileHash -LiteralPath (Join-Path $RepositoryRoot $name) -Algorithm SHA256).Hash }
+    }
     return $inputs
 }
 

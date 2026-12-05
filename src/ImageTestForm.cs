@@ -1,9 +1,10 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -14,6 +15,7 @@ namespace MapleOverlay
     {
         internal Bitmap Image;
         internal string RecognizedText;
+        internal string ItemPlanReport;
         internal int OcrLines,Matched,Painted;
         public void Dispose(){if(Image!=null){Image.Dispose();Image=null;}}
     }
@@ -53,6 +55,7 @@ namespace MapleOverlay
                 using(Bitmap prepared=PrepareForOcr(source,out scale,false,1800.0f))
                 {
                     result=await RecognizeAsync(prepared,token);token.ThrowIfCancellationRequested();
+                    result=await ImproveEquipmentAsync(source,scale,result,token);
                     found=BuildLabels(result,scale,prepared,LabelBuildScope.Discovery);
                 }
                 MergeAdjacentLongLabels(found);MergeOverlappingSameTextLabels(found);
@@ -67,8 +70,23 @@ namespace MapleOverlay
                 {
                     if(simpleLayer!=null)
                     {
-                        using(Graphics g=Graphics.FromImage(output.Image))g.DrawImageUnscaled(simpleLayer,0,0);
+                        using(Graphics g=Graphics.FromImage(output.Image))
+                            g.DrawImage(simpleLayer,new Rectangle(Point.Empty,source.Size),
+                                new Rectangle(Point.Empty,simpleLayer.Size),GraphicsUnit.Pixel);
                         output.Painted=simpleReady.Count;
+                        int itemLabels=0;foreach(OverlayLabel itemLabel in found)if(itemLabel.ItemPanel!=null)itemLabels++;
+                        Program.LogRuntimeEvent("item-picture-labels","labels="+found.Count+" item="+itemLabels+" ready="+simpleReady.Count);
+                        lastItemPaintLogGeneration=-1;
+                        MarkItemPlansPainted(found,"picture",true);
+                        StringBuilder itemPlans=new StringBuilder();
+                        HashSet<ItemPanelPlan> seenPlans=new HashSet<ItemPanelPlan>();
+                        foreach(OverlayLabel itemLabel in found)
+                        {
+                            if(itemLabel.ItemPanel==null||!seenPlans.Add(itemLabel.ItemPanel))continue;
+                            if(itemPlans.Length>0)itemPlans.Append(" | ");
+                            itemPlans.Append(itemLabel.ItemPanel.Describe());
+                        }
+                        output.ItemPlanReport=itemPlans.ToString();
                     }
                     token.ThrowIfCancellationRequested();
                     Program.LogRuntimeEvent("picture-test","engine="+primaryOcr.EngineLabel+
@@ -82,6 +100,7 @@ namespace MapleOverlay
         {
             if(disposing)
             {
+                if(equipmentWeb!=null)equipmentWeb.Dispose();
                 if(ownsPrimaryOcr&&primaryOcr!=null)primaryOcr.Dispose();
                 if(imageTestOnly&&!imageBackendDisposed)
                 {
@@ -115,7 +134,7 @@ namespace MapleOverlay
         {
             Current=this;ownsClient=shared==null;client=shared??new PrimaryOcrClient(AppDomain.CurrentDomain.BaseDirectory);
             backend=new OverlayForm(true,client,store);
-            Text="枫语幕 v4.0 · 本地图片 OCR 测试";ClientSize=new Size(1120,760);MinimumSize=new Size(760,540);
+            Text="枫语幕 v5.0.0.27 · 本地图片 OCR 测试";ClientSize=new Size(1120,760);MinimumSize=new Size(760,540);
             Font=new Font("Microsoft YaHei UI",9);KeyPreview=true;
             FlowLayoutPanel bar=new FlowLayoutPanel{Dock=DockStyle.Top,Height=44,Padding=new Padding(6)};
             Button open=new Button{Text="打开图片…",Width=110,Height=28};open.Click+=delegate{OpenPicture();};
@@ -149,7 +168,9 @@ namespace MapleOverlay
                     {
                         if(decoded.Width>8192||decoded.Height>8192||(long)decoded.Width*decoded.Height>16000000)throw new ArgumentException("图片过大，请使用单张游戏窗口截图。");
                         Bitmap next=new Bitmap(decoded.Width,decoded.Height,PixelFormat.Format32bppArgb);
-                        using(Graphics g=Graphics.FromImage(next))g.DrawImageUnscaled(decoded,0,0);
+                        using(Graphics g=Graphics.FromImage(next))
+                            g.DrawImage(decoded,new Rectangle(Point.Empty,next.Size),
+                                new Rectangle(Point.Empty,decoded.Size),GraphicsUnit.Pixel);
                         ticket++;if(cancellation!=null)cancellation.Cancel();picture.Image=null;ClearResult();if(original!=null)original.Dispose();original=next;picture.Image=original;
                         recognized.Clear();status.Text="图片已打开。点击识别并翻译或按 F8。";
                     }

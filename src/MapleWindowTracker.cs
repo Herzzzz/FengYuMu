@@ -103,12 +103,25 @@ namespace MapleOverlay
         public void Dispose() { captureClient.Dispose(); }
         internal long GeometryVersion { get { lock (gate) return geometryVersion; } }
         private string diagnostic = "尚未查找 MapleStory 窗口";
+        // Set by SelectCandidate when the strongest candidates tie and none of them is the
+        // foreground window. Binding to either one would translate the wrong client, so the
+        // tracker refuses to lock and reports why instead of guessing.
+        private bool selectionAmbiguous;
+        private int ambiguousCandidates;
 
         internal MapleWindowState State { get { lock (gate) return state; } }
         internal MapleWindowInfo Locked { get { lock (gate) return locked; } }
         internal string Diagnostic { get { lock (gate) return diagnostic; } }
 
         internal bool IsLocked { get { lock (gate) return state == MapleWindowState.Locked && locked != null; } }
+
+        // True only while the tracker is deliberately unlocked because two or more equally
+        // strong clients exist. Read by the UI so a refusal can be explained instead of being
+        // reported as the generic "no client found" case.
+        internal bool IsSelectionAmbiguous
+        {
+            get { lock (gate) return selectionAmbiguous && state == MapleWindowState.NotFound; }
+        }
 
         // A candidate list is exposed for diagnostics and for the regression tests, which
         // assert the evidence rules without needing a real game client on the machine.
@@ -210,9 +223,13 @@ namespace MapleOverlay
             if (chosen == null)
             {
                 bool wasLocked = hadLock;
+                bool ambiguous = selectionAmbiguous;
                 locked = null;
                 state = MapleWindowState.NotFound;
-                diagnostic = "未找到 MapleStory 客户端，请先启动游戏";
+                diagnostic = ambiguous
+                    ? "检测到 " + ambiguousCandidates +
+                        " 个 MapleStory 窗口，无法唯一判断，请点一下要翻译的游戏窗口"
+                    : "未找到 MapleStory 客户端，请先启动游戏";
                 if (wasLocked)
                 {
                     hadLock = false;
@@ -222,16 +239,11 @@ namespace MapleOverlay
                 return;
             }
 
-            if (IsFullScreenClient(chosen.ClientBounds))
-            {
-                bool wasLocked = hadLock;
-                locked = chosen;
-                state = MapleWindowState.FullScreen;
-                diagnostic = "检测到全屏 MapleStory，请切换为窗口模式后重试";
-                hadLock = false;
-                if (wasLocked) OnRebound(MapleRebindReason.FullScreenChanged);
-                return;
-            }
+            // Borderless fullscreen is still an ordinary window that covers its monitor, so
+            // Windows Graphics Capture reads it like any other client. Exclusive fullscreen
+            // captures as a black frame; the capture path flags that instead of refusing the
+            // whole mode, so 2560x1440 full-screen players still get translation.
+            bool fullScreen = IsFullScreenClient(chosen.ClientBounds);
 
             MapleRebindReason reason = MapleRebindReason.None;
             if (!hadLock) reason = MapleRebindReason.FirstLock;
@@ -256,12 +268,20 @@ namespace MapleOverlay
             hadLock = true;
             diagnostic = chosen.CaptureAllowed ? "已锁定 MapleStory，按 F8 翻译" :
                 "游戏被其他窗口遮挡或不在前台，已暂停截图";
+            if (fullScreen)
+                diagnostic = chosen.CaptureAllowed ? "已锁定全屏 MapleStory，按 F8 翻译" :
+                    "全屏 MapleStory 不在前台，已暂停截图";
 
             if (reason != MapleRebindReason.None) OnRebound(reason);
         }
 
         private MapleWindowInfo SelectCandidate(List<MapleWindowInfo> found, MapleWindowInfo foreground)
         {
+            lock (gate)
+            {
+                selectionAmbiguous = false;
+                ambiguousCandidates = 0;
+            }
             if (found.Count == 0)
             {
                 // A live handle does not prove a visible, non-minimized client.
@@ -288,12 +308,34 @@ namespace MapleOverlay
                     if (item.Handle == foreground.Handle) return item;
             }
 
+            // No lock and no foreground client. Among equally strong candidates there is no
+            // honest way to tell which client the player means, and picking the first one would
+            // translate the wrong window. Refuse to lock and report the reason; the caller turns
+            // that into a one-line Chinese status instead of a guess.
             MapleWindowInfo best = null;
+            int bestEvidence = 0;
+            int bestCount = 0;
             foreach (MapleWindowInfo item in found)
             {
-                // Equal or weaker evidence is not enough to move an existing lock onto a
-                // different window: fail closed instead of guessing between two clients.
-                if (best == null || item.Evidence > best.Evidence) best = item;
+                if (best == null || item.Evidence > bestEvidence)
+                {
+                    best = item;
+                    bestEvidence = item.Evidence;
+                    bestCount = 1;
+                }
+                else if (item.Evidence == bestEvidence)
+                {
+                    bestCount++;
+                }
+            }
+            if (best != null && bestCount > 1)
+            {
+                lock (gate)
+                {
+                    selectionAmbiguous = true;
+                    ambiguousCandidates = bestCount;
+                }
+                return null;
             }
             return best;
         }
@@ -401,17 +443,20 @@ namespace MapleOverlay
         // safe to capture, in which case callers must NOT fall back to a full-desktop scan.
         internal bool TryGetCaptureBounds(out Rectangle bounds, out bool fullScreen)
         {
+            return ResolveCaptureBounds(out bounds,out fullScreen,false);
+        }
+        private bool ResolveCaptureBounds(out Rectangle bounds,out bool fullScreen,bool allowCovered)
+        {
             Refresh();
             lock (gate)
             {
                 bounds = Rectangle.Empty;
-                fullScreen = state == MapleWindowState.FullScreen;
-                if (state == MapleWindowState.FullScreen) return false;
+                fullScreen = false;
                 if (state != MapleWindowState.Locked || locked == null)
                 {
                     return false;
                 }
-                if (!locked.CaptureAllowed || !IsWindow(locked.Handle) ||
+                if ((!allowCovered && !locked.CaptureAllowed) || !IsWindow(locked.Handle) ||
                     !IsWindowVisible(locked.Handle) || IsIconic(locked.Handle)) return false;
                 // Re-measure on demand: the client may have moved since the last poll.
                 RECT client;
@@ -420,10 +465,14 @@ namespace MapleOverlay
                 {
                     Rectangle current = new Rectangle(origin.X, origin.Y,
                         client.Right - client.Left, client.Bottom - client.Top);
-                    if (current.Width >= 160 && current.Height >= 120 && !IsFullScreenClient(current))
+                    // Borderless fullscreen covers its monitor but is still a normal client
+                    // rectangle; capture it like any other size. Exclusive fullscreen yields
+                    // an all-black frame, which CaptureClientBitmapAsync reports by name.
+                    if (current.Width >= 160 && current.Height >= 120)
                     {
                         if (current != locked.ClientBounds) return false;
                         bounds = current;
+                        fullScreen = IsFullScreenClient(current);
                         return true;
                     }
                 }
@@ -437,6 +486,8 @@ namespace MapleOverlay
             if (Rectangle.Intersect(client, SystemInformation.VirtualScreen) != client) return false;
             uint ownProcess = (uint)Process.GetCurrentProcess().Id;
             IntPtr above = GetWindow(target, GW_HWNDPREV);
+            long clientArea = (long)client.Width * client.Height;
+            long coveredArea = 0;
             int inspected = 0;
             while (above != IntPtr.Zero && inspected++ < 2048)
             {
@@ -444,11 +495,20 @@ namespace MapleOverlay
                 GetWindowThreadProcessId(above, out owner);
                 RECT rect;
                 if (owner != ownProcess && IsWindowVisible(above) && !IsIconic(above) &&
-                    GetWindowRect(above, out rect) &&
-                    Rectangle.Intersect(client, Rectangle.FromLTRB(rect.Left, rect.Top,
-                        rect.Right, rect.Bottom)).Width > 0 &&
-                    Rectangle.Intersect(client, Rectangle.FromLTRB(rect.Left, rect.Top,
-                        rect.Right, rect.Bottom)).Height > 0) return false;
+                    GetWindowRect(above, out rect))
+                {
+                    Rectangle overlap = Rectangle.Intersect(client,
+                        Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom));
+                    if (overlap.Width > 0 && overlap.Height > 0)
+                    {
+                        coveredArea += (long)overlap.Width * overlap.Height;
+                        // Windows Graphics Capture reads the window's own surface, so a
+                        // floating chat box or a partial overlay does not break the capture.
+                        // Refusing on any 1-pixel overlap made F8 silently do nothing for
+                        // two users; only a mostly-hidden client is a real problem.
+                        if (clientArea > 0 && coveredArea * 100 >= clientArea * 60) return false;
+                    }
+                }
                 above = GetWindow(above, GW_HWNDPREV);
             }
             return above == IntPtr.Zero;
@@ -456,12 +516,20 @@ namespace MapleOverlay
 
         // Capture only the target's client DC. Never substitute desktop pixels if the
         // target refuses WM_PRINT, changes identity/geometry, or is covered/minimized.
-        internal async Task<WindowCaptureFrame> CaptureClientBitmapAsync(
+        internal Task<WindowCaptureFrame> CaptureClientBitmapAsync(
             CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return CaptureWindowSurfaceAsync(cancellationToken,false);
+        }
+        internal Task<WindowCaptureFrame> CaptureStatisticsFrameAsync()
+        {
+            return CaptureWindowSurfaceAsync(CancellationToken.None,true);
+        }
+        private async Task<WindowCaptureFrame> CaptureWindowSurfaceAsync(CancellationToken cancellationToken,bool allowCovered)
         {
             Rectangle bounds;
             bool fullScreen;
-            if (!TryGetCaptureBounds(out bounds, out fullScreen))
+            if (!ResolveCaptureBounds(out bounds,out fullScreen,allowCovered))
                 throw new InvalidOperationException(Diagnostic);
             MapleWindowInfo target = Locked;
             long version = GeometryVersion;
@@ -471,11 +539,36 @@ namespace MapleOverlay
                 cancellationToken.ThrowIfCancellationRequested();
                 Refresh();
                 if (GeometryVersion != version || Locked == null ||
-                    Locked.Handle != target.Handle || Locked.ProcessId != target.ProcessId || !Locked.CaptureAllowed)
+                    Locked.Handle != target.Handle || Locked.ProcessId != target.ProcessId || (!allowCovered && !Locked.CaptureAllowed) || IsIconic(target.Handle))
                     throw new OperationCanceledException("截图期间游戏窗口发生变化，已丢弃画面");
+                // Exclusive fullscreen surfaces capture as an all-black bitmap. Say so instead
+                // of OCR-ing a black rectangle and painting nothing.
+                if (IsBlankFrame(bitmap))
+                    throw new InvalidOperationException(
+                        "全屏独占模式无法截图；请把游戏切换为窗口或无边框全屏模式后按 " +
+                        "F8 重试");
                 return new WindowCaptureFrame { Bitmap = bitmap, Bounds = bounds, Version = version };
             }
             catch { bitmap.Dispose(); throw; }
+        }
+
+        // An exclusive-fullscreen surface comes back as a uniform black bitmap. Sampling a
+        // coarse grid keeps the check far below one millisecond even for a 4K frame.
+        private static bool IsBlankFrame(Bitmap bitmap)
+        {
+            if (bitmap == null || bitmap.Width < 8 || bitmap.Height < 8) return false;
+            const int Columns = 24, Rows = 12;
+            for (int y = 0; y < Rows; y++)
+            {
+                int py = (bitmap.Height - 1) * y / (Rows - 1);
+                for (int x = 0; x < Columns; x++)
+                {
+                    int px = (bitmap.Width - 1) * x / (Columns - 1);
+                    Color pixel = bitmap.GetPixel(px, py);
+                    if (pixel.R > 8 || pixel.G > 8 || pixel.B > 8) return false;
+                }
+            }
+            return true;
         }
 
         internal string Describe()

@@ -19,6 +19,9 @@ namespace MapleOverlay
     // No display-affinity flag, desktop capture, cached bitmap, injection or input hook.
     internal sealed class GraphicsWindowCapture : IDisposable
     {
+        // Last captured client size. Shown in the tray tooltip so the user can confirm
+        // the app is reading the same window size the game reports.
+        internal static int LastFrameWidth, LastFrameHeight;
         private IntPtr nativeDevice, context;
         private IDirect3DDevice device;
         [StructLayout(LayoutKind.Sequential)] private struct NativeRect { internal int Left, Top, Right, Bottom; }
@@ -198,6 +201,8 @@ namespace MapleOverlay
                 }
                 // operationGate keeps the session alive. Do not hold the callback lock
                 // across GPU readback or file logging: incoming frames must drain promptly.
+                LastFrameWidth = client.Width;
+                LastFrameHeight = client.Height;
                 Program.LogRuntimeEvent("capture-worker-frame", "backend=windows-graphics-capture fresh=true" +
                     " requestedTicks=" + requestStarted + " frameTicks=" + acceptedTicks + " width=" + client.Width + " height=" + client.Height);
                 return ReadFrame(frame, window, client);

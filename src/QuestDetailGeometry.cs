@@ -14,8 +14,11 @@ namespace MapleOverlay
     {
         internal static bool IsSummaryKey(string key)
         {
-            return key == "quest summary" ||
-                key == "questsummary";
+            // OCR drops or moves the separator ("Quest.Summary", "Quest•Summary",
+            // "Quest:Summary"), so compare the compact form instead of two literals.
+            string compact = (key ?? "").Replace(".", "").Replace(":", "")
+                .Replace("•", "").Replace("·", "").Replace(" ", "");
+            return compact == "questsummary";
         }
 
         internal static Rectangle LinkedWindow(

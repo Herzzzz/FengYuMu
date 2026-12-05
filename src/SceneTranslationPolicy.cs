@@ -25,7 +25,9 @@ namespace MapleOverlay
                     Math.Abs(((a >> 8) & 255) - ((b >> 8) & 255)) + Math.Abs((a & 255) - (b & 255));
                 if (distance >= 96) changed++;
             }
-            return changed * 5 >= original.Length;
+            // 20% changed pixels was too eager: a moving character or effect inside the
+            // label area retired the whole translation. Require 40% before a patch counts.
+            return changed * 10 >= original.Length * 4;
         }
 
         internal static RectangleF CardBounds(RectangleF anchor, SizeF measured,

@@ -71,11 +71,11 @@ internal static bool[] MakeTransparent(Bitmap patch,int[] frame,int width,int he
                 surface.Region.Height > surface.SourceHeight + 6 || surface.Region.Height < 3) return 0;
             using (Bitmap sample = new Bitmap(1,1,PixelFormat.Format32bppArgb))
             using (Graphics graphics = Graphics.FromImage(sample))
-            using (Font font = new Font("SimSun", Math.Max(12 * dpiScale,
+            using (Font font = new Font(OverlayFonts.BodyFamily, Math.Max(12 * dpiScale,
                 Math.Min(26 * dpiScale, surface.SourceHeight)), FontStyle.Regular, GraphicsUnit.Pixel))
             using (StringFormat format = new StringFormat(StringFormat.GenericTypographic))
             {
-                graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
                 format.FormatFlags &= ~StringFormatFlags.NoWrap;
                 format.Trimming = StringTrimming.None;
                 int fitted, lines;
@@ -105,13 +105,13 @@ internal static bool[] MakeTransparent(Bitmap patch,int[] frame,int width,int he
                 using (Bitmap mask = new Bitmap(patch.Width, patch.Height, PixelFormat.Format32bppArgb))
                 {
                 using (Graphics graphics = Graphics.FromImage(mask))
-                using (Font font = new Font("SimSun", Math.Max(12 * dpiScale,
+                using (Font font = new Font(OverlayFonts.BodyFamily, Math.Max(12 * dpiScale,
                     Math.Min(26 * dpiScale, surface.SourceHeight)), FontStyle.Regular, GraphicsUnit.Pixel))
                 using (StringFormat format = new StringFormat(StringFormat.GenericTypographic))
                 using (SolidBrush ink = new SolidBrush(Color.White))
                 {
                     graphics.Clear(Color.Transparent);
-                    graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                    graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
                     format.FormatFlags &= ~StringFormatFlags.NoWrap;
                     format.Trimming = StringTrimming.None;
                     RectangleF content = new RectangleF(3, 1, patch.Width - 5, patch.Height - 2);

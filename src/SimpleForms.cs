@@ -32,7 +32,8 @@ namespace MapleOverlay
         System = 6,
         Notice = 7,
         Megaphone = 8,
-        Manual = 9
+        Manual = 9,
+        Unknown = 10
     }
 
     internal sealed class ChatVisualStyle
@@ -55,7 +56,7 @@ namespace MapleOverlay
                     ForeColor = Color.FromArgb(241, 245, 249),
                     BackColor = Color.FromArgb(18, 18, 22),
                     HasBackground = false,
-                    Category = ChatSourceCategory.Normal
+                    Category = ChatSourceCategory.Unknown
                 };
             }
         }
@@ -97,12 +98,19 @@ namespace MapleOverlay
                 ForeColor = foreground,
                 BackColor = background,
                 HasBackground = broadcast,
-                Category = ClassifySource(sourceText, sampledForeground, kind)
+                Category = ClassifySourceWithBackground(sourceText, sampledForeground,
+                    sampledBackground, kind)
             };
         }
 
         internal static ChatSourceCategory ClassifySource(string sourceText, Color foreground,
             ChatVisualKind visualKind)
+        {
+            return ClassifySourceWithBackground(sourceText, foreground, Color.Empty, visualKind);
+        }
+
+        internal static ChatSourceCategory ClassifySourceWithBackground(string sourceText, Color foreground,
+            Color background, ChatVisualKind visualKind)
         {
             string text = StripTimePrefix(sourceText).TrimStart();
             if (Regex.IsMatch(text, @"^(\[\s*notice\s*\]|notice\s*[:：]|公告\s*[:：])",
@@ -118,9 +126,35 @@ namespace MapleOverlay
             if (visualKind == ChatVisualKind.Megaphone || visualKind == ChatVisualKind.SuperMegaphone)
                 return ChatSourceCategory.Megaphone;
 
+            bool hasForeground = !foreground.IsEmpty;
+            bool hasBackground = !background.IsEmpty;
+            bool coloredBackground = hasBackground && IsLikelyColoredBand(background);
+
+            // A near-neutral stroke carries no channel hue. Treating it through the
+            // nearest saturated anchor made dark grey look like Guild purple.
+            if (hasForeground)
+            {
+                int chroma = Math.Max(foreground.R, Math.Max(foreground.G, foreground.B)) -
+                    Math.Min(foreground.R, Math.Min(foreground.G, foreground.B));
+                if (chroma < 24)
+                    return Luminance(foreground) >= 150
+                        ? ChatSourceCategory.Normal : ChatSourceCategory.Unknown;
+            }
+
             // GMS chat colors stay stable while antialiasing, UI scale and capture scaling
             // shift individual pixels. Classify by the nearest color family, not one exact RGB.
-            if (!foreground.IsEmpty)
+            if (hasForeground && !coloredBackground)
+            {
+                // Whisper green and alliance pale green sit almost equidistant from their
+                // two anchors, so a real whisper stroke landed between them and became
+                // Unknown. Separate the family by how much red it carries: the whisper
+                // stroke is a saturated green with little red, alliance is a pale green.
+                int greenBias = foreground.G - Math.Max(foreground.R, foreground.B);
+                if (greenBias >= 40 && foreground.G >= 170)
+                    return foreground.R < 120
+                        ? ChatSourceCategory.Whisper : ChatSourceCategory.Alliance;
+            }
+            if (hasForeground)
             {
                 Color[] anchors = {
                     Color.FromArgb(235,235,235),Color.FromArgb(255,204,102),Color.FromArgb(235,151,62),
@@ -143,10 +177,34 @@ namespace MapleOverlay
                     if(!distances.TryGetValue(categories[i],out previous)||distance<previous)distances[categories[i]]=distance;}
                 int best=Int32.MaxValue,second=Int32.MaxValue;ChatSourceCategory winner=ChatSourceCategory.Normal;
                 foreach(KeyValuePair<ChatSourceCategory,int> item in distances)if(item.Value<best){second=best;best=item.Value;winner=item.Key;}else second=Math.Min(second,item.Value);
-                if(best<=5200&&second-best>=650)return winner;
+                if(best<=5200&&second-best>=650)
+                {
+                    // Dark pink/blue strokes are the broadcast fill on top of a coloured
+                    // scene. They must not be re-read as a nearby System/Guild anchor;
+                    // only a confirmed band may promote them to Megaphone.
+                    if (coloredBackground && IsDarkBroadcastStroke(foreground))
+                        return ChatSourceCategory.Unknown;
+                    return winner;
+                }
             }
-            return visualKind == ChatVisualKind.System
-                ? ChatSourceCategory.System : ChatSourceCategory.Normal;
+            // A coloured scene without a confirmed band cannot prove Normal, System
+            // or a personal channel. Keep the message in All and record it as Unknown.
+            if (coloredBackground) return ChatSourceCategory.Unknown;
+            if (visualKind == ChatVisualKind.System) return ChatSourceCategory.System;
+            // No foreground, background or physical-row evidence is not proof of a
+            // player channel. Only an explicit text prefix above can name a source.
+            return ChatSourceCategory.Unknown;
+        }
+
+        private static bool IsDarkBroadcastStroke(Color color)
+        {
+            if (color.IsEmpty) return false;
+            int maximum = Math.Max(color.R, Math.Max(color.G, color.B));
+            int minimum = Math.Min(color.R, Math.Min(color.G, color.B));
+            if (maximum > 175 || maximum - minimum < 28) return false;
+            bool pink = color.R - color.G >= 34 && color.B - color.G >= 10;
+            bool blue = color.B - color.R >= 22 && color.G - color.R >= 4;
+            return pink || blue;
         }
 
         private static bool HasChannelPrefix(string text, string english, string chinese)
@@ -319,9 +377,9 @@ namespace MapleOverlay
             maximumCharacters = Math.Max(2000, characterLimit);
         }
 
-        internal void Add(ChatTranslationRecord record)
+        internal bool Add(ChatTranslationRecord record)
         {
-            if (record == null || String.IsNullOrWhiteSpace(record.Translation)) return;
+            if (record == null || String.IsNullOrWhiteSpace(record.Translation)) return false;
             if (record.Style == null) record.Style = ChatVisualStyle.Default;
             records.Add(record);
             int characters = 0;
@@ -332,8 +390,9 @@ namespace MapleOverlay
                     (current.Translation ?? "").Length + 16;
                 if (characters <= maximumCharacters) continue;
                 records.RemoveRange(0, index + 1);
-                break;
+                return true;
             }
+            return false;
         }
 
         internal List<ChatTranslationRecord> Select(ChatSourceCategory? category)
@@ -477,6 +536,7 @@ namespace MapleOverlay
         private Point dragWindowOrigin;
         private Control dragCaptureTarget;
         private string displayedText = "";
+        private DateTime lastFullRenderUtc = DateTime.MinValue;
         private bool hiddenByUser;
         private bool outboundBusy;
 
@@ -658,19 +718,29 @@ namespace MapleOverlay
             string next = AiTranslationWindowContent.Append("", translation);
             if (next.Length == 0) return;
             if (style == null) style = ChatVisualStyle.Default;
-            history.Add(new ChatTranslationRecord { Translation = next, Style = style });
+            bool trimmed = history.Add(new ChatTranslationRecord { Translation = next, Style = style });
             if (categoryFilter.SelectedCategory.HasValue &&
                 style.Category != categoryFilter.SelectedCategory.Value)
             {
                 status.Text = "新译文已归入“" + CategoryName(style.Category) + "”";
                 return;
             }
-            if (content.TextLength > 12000) RenderHistory();
-            else AppendVisibleTranslation(next, style);
+            // A full re-render clears and re-appends every row, and every appended row
+            // used to scroll the caret. Once the buffer filled up that ran on each new
+            // line, which is what made the window scroll nonstop. Re-render at most
+            // about once per second; otherwise append incrementally.
+            bool due = (DateTime.UtcNow - lastFullRenderUtc).TotalMilliseconds >= 1200;
+            if ((trimmed && due) || content.TextLength > 36000)
+            {
+                RenderHistory();
+                lastFullRenderUtc = DateTime.UtcNow;
+            }
+            else
+                AppendVisibleTranslation(next, style, true);
             UpdateStatus(style);
         }
 
-        private void AppendVisibleTranslation(string next, ChatVisualStyle style)
+        private void AppendVisibleTranslation(string next, ChatVisualStyle style, bool scrollToEnd)
         {
             content.SelectionStart = content.TextLength;
             content.SelectionLength = 0;
@@ -685,7 +755,7 @@ namespace MapleOverlay
             content.SelectionBackColor = content.BackColor;
             content.SelectionColor = content.ForeColor;
             displayedText = content.Text;
-            content.ScrollToCaret();
+            if (scrollToEnd) content.ScrollToCaret();
         }
 
         private void RenderHistory()
@@ -694,9 +764,13 @@ namespace MapleOverlay
             content.ReadOnly = false;
             content.Clear();
             content.ReadOnly = wasReadOnly;
+            content.SuspendLayout();
             foreach (ChatTranslationRecord record in history.Select(categoryFilter.SelectedCategory))
-                AppendVisibleTranslation(record.Translation, record.Style);
+                AppendVisibleTranslation(record.Translation, record.Style, false);
+            content.ResumeLayout();
             displayedText = content.Text;
+            content.SelectionStart = content.TextLength;
+            content.ScrollToCaret();
             status.Text = categoryFilter.SelectedCategory.HasValue
                 ? "正在显示“" + CategoryName(categoryFilter.SelectedCategory.Value) + "”聊天"
                 : "正在显示全部聊天";
@@ -704,11 +778,10 @@ namespace MapleOverlay
 
         private void UpdateStatus(ChatVisualStyle style)
         {
-            status.Text = style.Kind == ChatVisualKind.Megaphone
-                ? "普通喇叭译文已按蓝底显示"
-                : (style.Kind == ChatVisualKind.SuperMegaphone
-                    ? "超级喇叭译文已按粉底显示"
-                    : "AI新译文已归入“" + CategoryName(style.Category) + "”");
+            status.Text = style.Kind == ChatVisualKind.Megaphone ||
+                style.Kind == ChatVisualKind.SuperMegaphone
+                ? "喇叭译文已按原频道底色显示"
+                : "AI新译文已归入“" + CategoryName(style.Category) + "”";
         }
 
         internal static string CategoryName(ChatSourceCategory category)
@@ -724,6 +797,7 @@ namespace MapleOverlay
                 case ChatSourceCategory.System: return "系统";
                 case ChatSourceCategory.Notice: return "公告";
                 case ChatSourceCategory.Megaphone: return "喇叭";
+                case ChatSourceCategory.Unknown: return "未识别";
                 default: return "普通";
             }
         }
@@ -1194,6 +1268,45 @@ namespace MapleOverlay
         private readonly Panel dashboardPage = new BlueSurfacePanel();
         private readonly Panel aiPage = new BlueSurfacePanel();
         private readonly Panel aiHost = new Panel();
+        private readonly CheckBox supplySwitch=new CheckBox();
+        private readonly CheckBox statsSwitch = new CheckBox();
+        private readonly Button pauseStats = new BlueGlassButton();
+        private readonly Button statsStop = new BlueGlassButton();
+        private readonly Button statsRefresh = new BlueGlassButton();
+        private readonly Panel statsFooter = new Panel();
+        private readonly StatisticsCard pageStats = new StatisticsCard();
+        private int statsContentHeight;
+        private void ArrangeStatsFooter()
+        {
+            int scaleHeight=ScaleValue(68,currentLayoutScale);
+            int width=Math.Min(ScaleValue(logicalClientSize.Width,currentLayoutScale),aiPage.ClientSize.Width);
+            int left=Math.Max(0,(aiPage.ClientSize.Width-width)/2);
+            int top=ScaleValue(64,currentLayoutScale);
+            statsFooter.SetBounds(left,aiPage.ClientSize.Height-scaleHeight,width,scaleHeight);
+            int available=Math.Max(1,statsFooter.Top-top);
+            int gap=ScaleValue(6,currentLayoutScale);
+            statsContentHeight=overlay==null?StatisticsCard.DesignHeight:StatisticsCard.ContentHeight(overlay.SessionStats);
+            Size size=StatisticsCard.Fit(Math.Max(1,width-2*gap),Math.Max(1,(int)(available*.40)-2*gap),statsContentHeight);
+            pageStats.SetBounds(left+(width-size.Width)/2,statsFooter.Top-size.Height-gap,size.Width,size.Height);
+            aiHost.SetBounds(left,top,width,Math.Max(1,pageStats.Top-gap-top));
+        }
+        internal void UpdateStatistics()
+        {
+            if(overlay==null || !aiPage.Visible)return;
+            if(statsContentHeight!=StatisticsCard.ContentHeight(overlay.SessionStats))ArrangeStatsFooter();
+            pageStats.UpdateData(overlay.SessionStats,overlay.WalletStatus());
+            RefreshStatsControls();
+        }
+        private void RefreshStatsControls()
+        {
+            if(overlay==null)return;
+            supplySwitch.Checked=overlay.SessionStats.TrackSupplies;
+            statsSwitch.Checked=overlay.SessionStats.Enabled;
+            pauseStats.Enabled=overlay.SessionStats.Enabled;
+            pauseStats.Text=overlay.SessionStats.Paused?"继续统计":"暂停统计";
+            statsStop.Enabled=overlay.SessionStats.Enabled;
+            statsRefresh.Enabled=overlay.SessionStats.Running;
+        }
         private readonly Button continuousCard = new BlueGlassButton();
         private readonly Button floatingCard = new BlueGlassButton();
         private readonly Button snapModeButton = new BlueGlassButton();
@@ -1221,7 +1334,7 @@ namespace MapleOverlay
             overlay = owner;
             AutoScaleDimensions = new SizeF(96.0f, 96.0f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "枫语幕 v4.0";
+            Text = "枫语幕 v5.0.0.27";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
@@ -1273,13 +1386,30 @@ namespace MapleOverlay
             startPage.Anchor = AnchorStyles.Top | AnchorStyles.Bottom |
                 AnchorStyles.Left | AnchorStyles.Right;
             startPage.BackColor = Color.FromArgb(238, 245, 255);
-            Button update = MakeButton("枫语幕4.0 正式版", Point.Empty,
+            Button update = MakeButton("检查更新", Point.Empty,
                 new Size(250, 44), false);
             update.Enabled = true;
             update.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
             update.Click += async delegate {
                 if (overlay != null) await overlay.InstallLatestApplicationAsync(update);
             };
+            // Startup probe: surface the newer tag on the button itself instead of making the
+            // player click to discover it. The ZIP transfer still only starts on click, and a
+            // failed probe leaves the button as the plain "检查更新".
+            Task updateProbe = Task.Run(async delegate {
+                string tag = "";
+                try { tag = await ApplicationUpdater.CheckLatestTagAsync(); } catch { return; }
+                if (String.IsNullOrEmpty(tag)) return;
+                try {
+                    if (ApplicationUpdater.CompareTags(tag,ApplicationUpdater.RunningTag)<=0) return;
+                    update.BeginInvoke(new Action(delegate {
+                        if (update.IsDisposed) return;
+                        update.Tag = tag;
+                        update.Text = "发现 " + tag + " · 点击更新";
+                        update.ForeColor = Color.FromArgb(178, 34, 52);
+                    }));
+                } catch { }
+            });
             CircleActionButton start = new CircleActionButton {
                 Text = "开始翻译", ForeColor = Color.White,
                 Font = new Font("Microsoft YaHei UI", 20.0f, FontStyle.Bold),
@@ -1288,6 +1418,27 @@ namespace MapleOverlay
             start.Click += delegate { ShowDashboardPage(); };
             Button picture=MakeButton("打开图片测试（无需登录游戏）",Point.Empty,new Size(360,42),false);
             picture.Click+=delegate{overlay.ShowImageTest();};
+            // Farming session controls, visible on the start page so they are not hidden in
+            // the tray menu. The panel itself is click-through, so the buttons live here.
+            Button statsStart=MakeButton("开始统计",Point.Empty,new Size(92,34),false);
+            Button statsPause=MakeButton("暂停",Point.Empty,new Size(70,34),false);
+            Button statsResume=MakeButton("继续",Point.Empty,new Size(70,34),false);
+            Button statsStop=MakeButton("结束",Point.Empty,new Size(70,34),false);
+            Button statsRefresh=MakeButton("刷新数据",Point.Empty,new Size(92,34),false);
+            Label statsState=new Label {
+                Text="刷怪统计：未开始", AutoSize=true,
+                Font=new Font("Microsoft YaHei UI",9f,FontStyle.Bold),
+                BackColor=Color.Transparent, ForeColor=Color.FromArgb(58,74,102)
+            };
+            EventHandler statsSync=delegate {
+                if(overlay==null)return;
+                statsState.Text="刷怪统计："+overlay.StatisticsStateText();
+            };
+            statsStart.Click+=delegate { if(overlay!=null){ overlay.StartStatisticsSession(); statsSync(null,EventArgs.Empty); } };
+            statsPause.Click+=delegate { if(overlay!=null){ overlay.PauseStatisticsSession(); statsSync(null,EventArgs.Empty); } };
+            statsResume.Click+=delegate { if(overlay!=null){ overlay.ResumeStatisticsSession(); statsSync(null,EventArgs.Empty); } };
+            statsStop.Click+=delegate { if(overlay!=null){ overlay.StopStatisticsSession(); statsSync(null,EventArgs.Empty); } };
+            statsRefresh.Click+=delegate { if(overlay!=null){ overlay.RefreshStatisticsNow(); statsRefresh.Text="已刷新"; } };
             EventHandler centerStart = delegate {
                 int diameter = Math.Max(190, Math.Min(280,
                     (int)(Math.Min(startPage.ClientSize.Width, startPage.ClientSize.Height) * 0.54f)));
@@ -1297,12 +1448,28 @@ namespace MapleOverlay
                 update.Location = new Point((startPage.ClientSize.Width - update.Width) / 2, 34);
                 picture.Width=Math.Max(100,Math.Min(360,startPage.ClientSize.Width-60));
                 picture.Location=new Point((startPage.ClientSize.Width-picture.Width)/2,110);
+                int statsWidth=92+70+70+70+92+4*8;
+                int statsLeft=Math.Max(8,(startPage.ClientSize.Width-statsWidth)/2);
+                int statsTop=Math.Max(150,startPage.ClientSize.Height-46);
+                statsStart.Location=new Point(statsLeft,statsTop);
+                statsPause.Location=new Point(statsLeft+100,statsTop);
+                statsResume.Location=new Point(statsLeft+178,statsTop);
+                statsStop.Location=new Point(statsLeft+256,statsTop);
+                statsRefresh.Location=new Point(statsLeft+334,statsTop);
+                statsState.Location=new Point(statsLeft,statsTop-24);
+                statsSync(null,EventArgs.Empty);
             };
             startPage.Resize += centerStart;
             picture.Anchor=AnchorStyles.Top|AnchorStyles.Left;
             startPage.Controls.Add(picture);
             startPage.Controls.Add(update);
             startPage.Controls.Add(start);
+            startPage.Controls.Add(statsState);
+            startPage.Controls.Add(statsStart);
+            startPage.Controls.Add(statsPause);
+            startPage.Controls.Add(statsResume);
+            startPage.Controls.Add(statsStop);
+            startPage.Controls.Add(statsRefresh);
             centerStart(startPage, EventArgs.Empty);
         }
 
@@ -1484,11 +1651,34 @@ namespace MapleOverlay
             aiHost.BackColor = Color.FromArgb(238, 245, 255);
             aiPage.Controls.Add(aiHost);
             aiPage.Controls.Add(header);
-            aiPage.Resize += delegate {
-                int preferredWidth = ScaleValue(logicalClientSize.Width, currentLayoutScale);
-                aiHost.Width = Math.Min(preferredWidth, aiPage.ClientSize.Width);
-                aiHost.Left = Math.Max(0, (aiPage.ClientSize.Width - aiHost.Width) / 2);
+            statsSwitch.Text="经验与金币统计";statsSwitch.Checked=true;
+            statsSwitch.SetBounds(8,4,150,34);
+            statsSwitch.Click+=delegate {
+                if(overlay!=null && statsSwitch.Checked!=overlay.SessionStats.Enabled)overlay.SetStatisticsControl(false);
+                RefreshStatsControls();
             };
+            pauseStats.Text="暂停统计";pauseStats.SetBounds(160,4,84,34);
+            pauseStats.Anchor=AnchorStyles.Right|AnchorStyles.Top;
+            pauseStats.Click+=delegate {if(overlay!=null)overlay.SetStatisticsControl(true);RefreshStatsControls();};
+            // 结束 resets the session, 刷新 forces one immediate read (open the bag first).
+            statsStop.Text="结束";statsStop.SetBounds(248,4,70,34);
+            statsStop.Anchor=AnchorStyles.Right|AnchorStyles.Top;
+            statsStop.Click+=delegate {if(overlay!=null)overlay.StopStatisticsSession();RefreshStatsControls();};
+            statsRefresh.Text="刷新数据";statsRefresh.SetBounds(322,4,96,34);
+            statsRefresh.Anchor=AnchorStyles.Right|AnchorStyles.Top;
+            statsRefresh.Click+=delegate {if(overlay!=null)overlay.RefreshStatisticsNow();};
+            supplySwitch.Text="统计快捷栏消耗";supplySwitch.SetBounds(8,38,180,26);
+            supplySwitch.Click+=delegate {
+                if(overlay!=null){overlay.SessionStats.SetSupplyTracking(supplySwitch.Checked);UpdateStatistics();}
+            };
+            statsFooter.Controls.Add(supplySwitch);
+            statsFooter.Size=new Size(430,68);
+            statsFooter.BackColor=Color.FromArgb(244,248,255);
+            statsFooter.Controls.Add(statsSwitch);statsFooter.Controls.Add(pauseStats);
+            statsFooter.Controls.Add(statsStop);statsFooter.Controls.Add(statsRefresh);
+            aiPage.Controls.Add(pageStats);aiPage.Controls.Add(statsFooter);
+            aiPage.Resize+=delegate {if(!applyingDpiLayout)ArrangeStatsFooter();};
+            ArrangeStatsFooter();
         }
 
         private Panel CreateHeader(string titleText, bool compact)
@@ -1679,6 +1869,7 @@ namespace MapleOverlay
             startPage.Size = surfaceSize;
             dashboardPage.Size = surfaceSize;
             aiPage.Size = surfaceSize;
+            ArrangeStatsFooter();
             if (arrangeDashboardCards != null) arrangeDashboardCards();
             if (arrangeRangeLegend != null) arrangeRangeLegend();
         }
@@ -1697,6 +1888,7 @@ namespace MapleOverlay
         internal void ShowAiPage()
         {
             ShowPage(aiPage);
+            UpdateStatistics();
             if (overlay != null) overlay.AttachChatTranslator(aiHost);
         }
 
@@ -1796,16 +1988,10 @@ namespace MapleOverlay
                 newDpi = (int)(message.WParam.ToInt64() & 0xffff);
             base.WndProc(ref message);
             if (message.Msg == WmExitSizeMove) EndUserWindowInteraction();
-            if (newDpi > 0 && dpiLayoutReady && IsHandleCreated && !IsDisposed)
-            {
-                BeginInvoke((MethodInvoker)delegate {
-                    if (!IsDisposed)
-                    {
-                        ApplyDpiLayout(newDpi, true, false);
-                        if (!snapInteraction && !snapUserSize.IsEmpty) EndUserWindowInteraction();
-                    }
-                });
-            }
+            // The startup DPI is the layout contract for this session. Re-running
+            // ApplyDpiLayout on WM_DPICHANGED (moving the window between monitors)
+            // applied the scale on top of already-scaled bounds and produced the
+            // oversized controls. Keep the session scale fixed instead.
         }
 
         internal string RunDpiLayoutSelfTest(int scalePercent)
@@ -1853,14 +2039,22 @@ namespace MapleOverlay
             }
         }
 
+        // The layout scale is a session constant. It used to be re-read from the
+        // current monitor whenever WM_DPICHANGED arrived; dragging the window between a
+        // 125% and a 100% monitor then re-applied the scale on top of the existing
+        // bounds and left the controls oversized. Read it once, on first use, and keep it.
+        private int cachedStartupDpi;
+
         private int GetCurrentDpi()
         {
+            if (cachedStartupDpi > 0) return cachedStartupDpi;
             try
             {
                 using (Graphics graphics = CreateGraphics())
-                    return Math.Max(BaseDpi, (int)Math.Round(graphics.DpiX));
+                    cachedStartupDpi = Math.Max(BaseDpi, (int)Math.Round(graphics.DpiX));
             }
-            catch { return BaseDpi; }
+            catch { cachedStartupDpi = BaseDpi; }
+            return cachedStartupDpi;
         }
 
         private void ApplyDpiLayout(int dpi, bool constrainToScreen, bool simulateFontScale)
@@ -1901,7 +2095,13 @@ namespace MapleOverlay
                 // controls have already been scaled, effectively applying part of the scale twice.
                 foreach (Control control in logicalBounds.Keys) control.Anchor = AnchorStyles.None;
                 // A DPI notification scales content; it must not undo a manual resize.
+                // But a window that was snapped narrow on a previous run must never stay
+                // narrower than the scaled content, or every card wraps and overflows
+                // (the oversized-looking panels in the report).
                 if (snapUserSize.IsEmpty && !snapInteraction) ClientSize = windowSize;
+                else if (ClientSize.Width < windowSize.Width || ClientSize.Height < windowSize.Height)
+                    ClientSize = new Size(Math.Max(ClientSize.Width, windowSize.Width),
+                        Math.Max(ClientSize.Height, windowSize.Height));
                 foreach (KeyValuePair<Control, Rectangle> item in logicalBounds)
                 {
                     Rectangle logical = item.Value;

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -60,7 +60,10 @@ namespace MapleOverlay
                 try { value.Endpoint = OnlineAiProtocol.NormalizeEndpoint(value.Endpoint); }
                 catch (ArgumentException) { } // Keep invalid input visible for correction; IsReady rejects it.
                 value.Model = Convert.ToString(key.GetValue("Model", DefaultModel));
-                value.PanelTranslationEnabled = Convert.ToInt32(key.GetValue("PanelTranslationEnabled", 0)) != 0;
+                // Panel translation (NPC dialogue/story panels) is on by default: the
+                // bundled dictionary has almost no NPC lines, so an off-by-default switch
+                // made the whole dialogue path silently inert.
+                value.PanelTranslationEnabled = Convert.ToInt32(key.GetValue("PanelTranslationEnabled", 1)) != 0;
                 object storedProvider = key.GetValue("Provider", null);
                 value.Provider = Convert.ToString(storedProvider);
                 if (String.Equals(value.Provider, "豆包 2.0 Lite（推荐）", StringComparison.Ordinal))
@@ -439,6 +442,18 @@ namespace MapleOverlay
             catch (Exception) { return ""; }
         }
 
+        // DeepSeek's newer chat models think by default on the OpenAI-compatible
+        // endpoint; a 5-line batch took 5.3s and 635 output tokens instead of 1.1s
+        // and 49. Translation needs the answer, not the reasoning. Only DeepSeek
+        // accepts this field, so other providers keep their existing bodies.
+        private static void DisableThinkingForDeepSeek(OnlineAiSettings settings,
+            Dictionary<string, object> requestBody)
+        {
+            if (settings == null || String.IsNullOrEmpty(settings.Model)) return;
+            if (!settings.Model.StartsWith("deepseek", StringComparison.OrdinalIgnoreCase)) return;
+            requestBody["thinking"] = new Dictionary<string, string> { { "type", "disabled" } };
+        }
+
         internal static string BuildPanelRequestBody(OnlineAiSettings settings, string source)
         {
             return BuildPanelRequestBody(settings, source, "");
@@ -464,18 +479,23 @@ namespace MapleOverlay
             bool responsesApi = settings.Endpoint.TrimEnd('/').EndsWith("/responses",
                 StringComparison.OrdinalIgnoreCase);
             Dictionary<string, object> requestBody = new Dictionary<string, object> {
-                { "model", settings.Model }, { "temperature", 0.1 }
+                { "model", settings.Model }, { "temperature", 0 }
             };
+            // A task body or item description can be several times longer than a chat
+            // line; a flat 256-token cap made DeepSeek answer finish_reason=length and
+            // the panel stayed English. Size the budget from the visible text instead.
+            int panelBudget = Math.Min(4096, Math.Max(512, (source ?? "").Length * 2 + 128));
             if (responsesApi)
             {
                 requestBody["instructions"] = system;
                 requestBody["input"] = user;
-                requestBody["max_output_tokens"] = 256;
+                requestBody["max_output_tokens"] = panelBudget;
                 requestBody["thinking"] = new Dictionary<string, string> { { "type", "disabled" } };
             }
             else
             {
-                requestBody["max_tokens"] = 256;
+                requestBody["max_tokens"] = panelBudget;
+                DisableThinkingForDeepSeek(settings, requestBody);
                 if (settings.Model.StartsWith("glm-", StringComparison.OrdinalIgnoreCase))
                     requestBody["do_sample"] = false;
                 requestBody["messages"] = new object[] {
@@ -565,16 +585,114 @@ namespace MapleOverlay
             return match.Success ? "（错误码：" + match.Groups[1].Value + "）" : "";
         }
 
+        // One request per chat frame instead of one per line. The batch is numbered and the
+        // count must match exactly: a shifted reply is invisible in the overlay, which is
+        // worse than no translation (same class of bug as a mis-filled placeholder).
+        // 16-item batches regularly hit the 20s timeout on a busy frame, and every timeout
+        // costs the whole frame; 8 keeps each request inside the provider's comfortable
+        // latency while still batching.
+        internal const int MaxBatchItems = 8;
+        public static Task<List<string>> TranslateBatchAsync(OnlineAiSettings settings,
+            IList<string> sources, string target, string glossary,
+            CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return Task.Run(delegate {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (sources == null || sources.Count == 0) return new List<string>();
+                string body = BuildBatchRequestBody(settings, sources, target, glossary);
+                byte[] data = Encoding.UTF8.GetBytes(body);
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(settings.Endpoint);
+                request.AllowAutoRedirect = false;
+                request.Method = "POST"; request.ContentType = "application/json";
+                request.Timeout = 30000; request.ReadWriteTimeout = 30000;
+                request.KeepAlive = true; request.ContentLength = data.Length;
+                request.Headers[HttpRequestHeader.Authorization] = "Bearer " + settings.ApiKey;
+                using (CancellationTokenRegistration registration = cancellationToken.Register(delegate { try { request.Abort(); } catch { } }))
+                {
+                    try
+                    {
+                        using (Stream stream = request.GetRequestStream()) stream.Write(data, 0, data.Length);
+                        string json;
+                        using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+                        using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                            json = reader.ReadToEnd();
+                        Dictionary<string, object> root = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+                        string text = ExtractText(root);
+                        text = Regex.Replace(text ?? "", "<think>[\\s\\S]*?</think>", "", RegexOptions.IgnoreCase);
+                        Dictionary<int, string> byIndex = new Dictionary<int, string>();
+                        foreach (Match line in Regex.Matches(text, @"(?m)^\s*(\d+)\s*[|｜]\s*(.+?)\s*$"))
+                        {
+                            int index;
+                            if (!Int32.TryParse(line.Groups[1].Value, out index)) continue;
+                            if (!byIndex.ContainsKey(index)) byIndex[index] = line.Groups[2].Value.Trim();
+                        }
+                        List<string> result = new List<string>();
+                        for (int i = 1; i <= sources.Count; i++)
+                        {
+                            string value;
+                            if (!byIndex.TryGetValue(i, out value) || value.Length == 0)
+                                throw new InvalidOperationException("批量译文条数不符");
+                            result.Add(value);
+                        }
+                        Program.LogRuntimeEvent("ai-batch", "count=" + sources.Count + " parsed=" + result.Count);
+                        return result;
+                    }
+                    catch (WebException ex)
+                    {
+                        if (cancellationToken.IsCancellationRequested) throw new OperationCanceledException(cancellationToken);
+                        LogHttpFailure(ex, settings);
+                        throw;
+                    }
+                }
+            }, cancellationToken);
+        }
+
+        private static string BuildBatchRequestBody(OnlineAiSettings settings, IList<string> sources,
+            string target, string glossary)
+        {
+            string system = BuildChatSystemPrompt(target, true);
+            StringBuilder user = new StringBuilder();
+            user.Append("按序号翻译下面 ").Append(sources.Count)
+                .Append(" 条玩家聊天，每条输出一行「序号|译文」，不要合并、不要遗漏：\n");
+            for (int i = 0; i < sources.Count; i++)
+                user.Append(i + 1).Append('|').Append(sources[i]).Append('\n');
+            if (!String.IsNullOrEmpty(glossary))
+                user.Append("本帧术语表（优先采用）：\n").Append(glossary).Append('\n');
+            bool responsesApi = settings.Endpoint.TrimEnd('/').EndsWith("/responses",
+                StringComparison.OrdinalIgnoreCase);
+            Dictionary<string, object> requestBody = new Dictionary<string, object> {
+                { "model", settings.Model }, { "temperature", 0 }
+            };
+            if (responsesApi)
+            {
+                requestBody["instructions"] = system;
+                requestBody["input"] = user.ToString();
+                requestBody["max_output_tokens"] = 4096;
+                requestBody["thinking"] = new Dictionary<string, string> { { "type", "disabled" } };
+            }
+            else
+            {
+                requestBody["max_tokens"] = 4096;
+                DisableThinkingForDeepSeek(settings, requestBody);
+                if (settings.Model.StartsWith("glm-", StringComparison.OrdinalIgnoreCase))
+                    requestBody["do_sample"] = false;
+                requestBody["messages"] = new object[] {
+                    new Dictionary<string, string> { { "role", "system" }, { "content", system } },
+                    new Dictionary<string, string> { { "role", "user" }, { "content", user.ToString() } }
+                };
+            }
+            return new JavaScriptSerializer().Serialize(requestBody);
+        }
         internal static string BuildRequestBody(OnlineAiSettings settings, string source,
             string target, string glossary)
         {
-            string system = BuildSystemPrompt(target);
+            string system = BuildChatSystemPrompt(target, false);
             string user = "只翻译下面这一条玩家聊天：\n" + source +
                 (glossary.Length > 0 ? "\n这句话的强制语境与命中术语（必须优先采用）：\n" + glossary : "");
             bool responsesApi = settings.Endpoint.TrimEnd('/').EndsWith("/responses",
                 StringComparison.OrdinalIgnoreCase);
             Dictionary<string, object> requestBody = new Dictionary<string, object> {
-                { "model", settings.Model }, { "temperature", 0.1 }
+                { "model", settings.Model }, { "temperature", 0 }
             };
             if (responsesApi)
             {
@@ -586,6 +704,7 @@ namespace MapleOverlay
             else
             {
                 requestBody["max_tokens"] = 512;
+                DisableThinkingForDeepSeek(settings, requestBody);
                 if (settings.Model.StartsWith("glm-", StringComparison.OrdinalIgnoreCase))
                     requestBody["do_sample"] = false;
                 requestBody["messages"] = new object[] {
@@ -596,20 +715,38 @@ namespace MapleOverlay
             return new JavaScriptSerializer().Serialize(requestBody);
         }
 
+        /// <summary>
+        /// Prompt for one chat line.  A batch request must not reuse it: the shared
+        /// text used to say "translate one message", which contradicts the numbered
+        /// multi-line user message and lets the model merge or drop lines.
+        /// </summary>
         internal static string BuildSystemPrompt(string target)
         {
-            // This prompt is intentionally compact.  It is sent once for every uncached chat
-            // line, so long examples here multiply both latency and billed input tokens.
+            return BuildChatSystemPrompt(target, false);
+        }
+
+        internal static string BuildChatSystemPrompt(string target, bool batch)
+        {
+            // This prompt is intentionally compact.  It is sent once for every uncached
+            // request, so long examples here multiply both latency and billed input tokens.
             string shared =
                 "你是冒险岛怀旧服国际服老玩家，熟悉 MapleStory Classic / Global。" +
-                "每次只译一条消息，按整句理解，禁止逐词硬译。" +
+                (batch ? "" : "每次只译一条消息，") +
+                "按整句理解，禁止逐词硬译。" +
                 "熟悉地图、职业、装备、怪物、技能、任务、PQ、交易和玩家黑话。" +
                 "普通日常聊天按原意，禁止强行套用游戏黑话。" +
+                (batch ? "原文可能有 OCR 误识（l/1、o/0），按玩家最可能说的理解。" : "") +
+                (batch ? "译文要短，像玩家在游戏里打字；stupid/damn/freaking 这类语气词按语气处理，不要逐词直译。" : "") +
                 "匹配优先级固定为：本句术语表和占位符 > 国际服正式名称 > 通行简称 > 自然口语；" +
                 "多义项或证据不足的专名、简称、玩家ID原样保留，禁止按字面创造或编造。" +
                 "B>/S>/T>/WTB/WTS/WTT/R>/J>/LF/LFG/LFM/KPQ及pt/ch/cc/ks/pc/repot/rebuff/rdy按冒险岛含义理解，short on dps表示缺输出。" +
+                "装备/卷轴语境里 sc、s、scrl、rolls 基本都是 scroll（卷轴），按卷轴理解，不要猜成伤害或技能。" +
+                "how + 装备/卷轴/属性的问句按「……怎么算」或「……怎么用」理解（how attack scroll = 攻击卷轴怎么算），不要直译成「怎么攻击」。" +
                 "__FYM_PLAYER_数字__和__FYM_TERM_数字__必须原样保留。保留数字、频道、价格、表情和语气。";
-            string finish = "只输出一行最终译文，不解释或复述原文，不得漏译、重复或编造。";
+            string finish = batch
+                ? "输出与输入同样多的行，每行「序号|译文」，序号原样保留、顺序不变；" +
+                  "不要合并、不要遗漏、不要解释或复述原文，不得编造。"
+                : "只输出一行最终译文，不解释或复述原文，不得漏译、重复或编造。";
             if ((target ?? "").IndexOf("西班牙", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 (target ?? "").IndexOf("Espa", StringComparison.OrdinalIgnoreCase) >= 0)
             {
@@ -627,8 +764,39 @@ namespace MapleOverlay
                     "收/求购用B>/WTB，卖/出售用S>/WTS。禁止混淆说话者方向；禁止擅自添加PQ。" +
                     "例：废弃三缺一＝R> KPQ 3/4；招人＝R> members；卖雪花镖20万＝S> Kumbi 200k。" + finish;
             }
+            if ((target ?? "").IndexOf("韩", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                (target ?? "").IndexOf("\uD55C", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                (target ?? "").IndexOf("Korea", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return shared +
+                    "把中文改写成简短自然的韩语玩家聊天（해요체，像国际服韩国玩家打字）；" +
+                    "游戏专名优先保留国际服英文正式名或通用简称，招募和交易沿用国际服黑话，禁止擅自添加PQ。" +
+                    "例：废弃三缺一＝R> KPQ 3/4；招人＝사람 구해요；卖雪花镖20万＝쿰비 20만 팝니다。" + finish;
+            }
             return shared +
                 "把外语翻成自然简短的简体中文玩家口语；游戏专名优先采用词库中的国服怀旧译名。" +
+                "短句、队伍/房间操作提示（1PLAYER / 2PLAYER / EXPEL / lock 等）也要完整译成中文，" +
+                "不要保留 the/a/an/is/are 这类英文虚词，不要半中半英。" +
+                // A row can be another language written in Latin letters (Spanish,
+                // Hebrew/Arabic/Russian romanization, or plain OCR mush). Telling the model
+                // "don't translate word by word" was not enough: it still produced
+                // "但我的以色列Nekuda Cornl Discor'di是个坏链接". A hard rule works --
+                // measured on the real rows: both romanized lines come back verbatim,
+                // while a normal trade line still translates.
+                // Hard "return the original" was too eager: a trade row with two
+                // abbreviations ("WOST GENOC EVER") was dropped instead of translated.
+                // Keep the escape hatch only for rows that are genuinely unreadable.
+                // Spanish and Korean rows are real player sentences, not romanised noise,
+                // so they must be recognised before the "unreadable" fallback fires.
+                "硬性规则：先判断原文语言——英语按英语理解；" +
+                "西班牙语（含 á é í ó ú ñ ¿ ¡，或 que/por/para/con/los/las/una 等高频词）按西语理解；" +
+                "韩语（한글）按韩语理解，韩语游戏词按国服译名处理（메소=金币，포션=药水，사냥=打怪）；" +
+                "韩语常用词：어이/야=喂，안녕=你好，뭐=什么，어디=哪里，잠깐=等一下，팝니다=出售，삽니다=收购，구해요=招人。" +
+                "韩语行必须给出中文译文，禁止把韩语当成乱码而输出数字、频道号或原文；人名、公会名保留原样。" +
+                "只有整句完全无法识别（纯乱码、随机字符堆叠）时才原样返回原文；" +
+                "只要大部分内容能按上述任一语言理解（哪怕夹缩写、拼写错误、OCR 误读），就按最可能的含义翻成中文，不要整句放弃。" +
+                "玩家ID、频道号、链接、Discord标签原样保留。" +
+                (batch ? "读者是国服老玩家，拿不准的专名保留英文，不要为了通顺编造译名。" : "") +
                 "reply/respond/whisper back表示回复，例如How do you whisper back someone?＝怎么回复别人的悄悄话？" +
                 finish;
         }
@@ -658,14 +826,28 @@ namespace MapleOverlay
         internal static string ToSimplifiedChinese(string value)
         {
             if (String.IsNullOrEmpty(value)) return value ?? "";
+            string converted;
             try
             {
-                StringBuilder converted = new StringBuilder(value.Length * 2 + 2);
+                StringBuilder buffer = new StringBuilder(value.Length * 2 + 2);
                 int length = LCMapStringEx("zh-CN", LcmapSimplifiedChinese, value, -1,
-                    converted, converted.Capacity, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-                return length > 0 ? converted.ToString() : value;
+                    buffer, buffer.Capacity, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                converted = length > 0 ? buffer.ToString() : value;
             }
-            catch { return value; }
+            catch { converted = value; }
+            return StripEnglishFunctionWords(converted);
+        }
+
+        // A short UI row ("EXPEL lock in the") came back as "把the踢了锁上": the model
+        // translated around the article instead of dropping it. Function words between
+        // Chinese characters carry no meaning; dedicated names are untouched because the
+        // rule only fires between two Chinese characters.
+        private static string StripEnglishFunctionWords(string value)
+        {
+            if (String.IsNullOrEmpty(value)) return value;
+            return Regex.Replace(value,
+                @"(?<=[\u4e00-\u9fff])\s*(?:\bthe\b|\ba\b|\ban\b|\bis\b|\bare\b|\bof\b|\bto\b|\band\b)\s*(?=[\u4e00-\u9fff])",
+                "", RegexOptions.IgnoreCase);
         }
 
         internal static bool LooksLikeInstructionLeak(string value)
@@ -938,6 +1120,7 @@ namespace MapleOverlay
             internal string Text = "";
             internal DateTime EnqueuedUtc = DateTime.UtcNow;
             internal ChatVisualStyle Style = ChatVisualStyle.Default;
+            internal int RowIndex = -1;
         }
 
         private sealed class ChatTranslationOutcome
@@ -957,8 +1140,13 @@ namespace MapleOverlay
             internal string Untranslated = "";
             internal Dictionary<string, string> NameTokens;
             internal Task<ChatTranslationOutcome> TranslationTask;
+            internal string PendingTranslation = "";
+            internal string TranslationGlossary = "";
             internal string Failure = "";
             internal bool CacheAfterTranslation;
+            internal ChatVisualStyle Style;
+            internal int RowIndex = -1;
+            internal PreparedChatLine DuplicateOf;
         }
 
         private readonly OverlayForm overlay;
@@ -966,6 +1154,8 @@ namespace MapleOverlay
         private readonly RichTextBox output = new RichTextBox();
         private readonly ChatCategoryFilterBar categoryFilter = new ChatCategoryFilterBar();
         private readonly ChatTranslationHistory translationHistory = new ChatTranslationHistory(24000);
+        private readonly List<PreparedChatLine> recentChatLines = new List<PreparedChatLine>(4);
+        private DateTime lastFullRenderUtc = DateTime.MinValue;
         private readonly Font outputOriginalFont = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular);
         private readonly Font outputTranslationFont = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold);
         private readonly Label status = new Label();
@@ -982,6 +1172,7 @@ namespace MapleOverlay
         private readonly ChatFrameContinuity chatContinuity = new ChatFrameContinuity();
         private DateTime lastChatDiagnosticUtc;
         private List<string> previousChatFrame = new List<string>();
+        private List<ChatVisualStyle> previousChatStyles = new List<ChatVisualStyle>();
         private readonly List<List<string>> recentChatFrames = new List<List<string>>();
         private List<KeyValuePair<string, string>> glossaryEntries = new List<KeyValuePair<string, string>>();
         private List<KeyValuePair<string, string>> outboundGlossaryEntries =
@@ -991,6 +1182,8 @@ namespace MapleOverlay
         private Dictionary<string, string> glossaryExactTranslations =
             new Dictionary<string, string>(StringComparer.Ordinal);
         private Dictionary<string, string> glossaryFullNames =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private Dictionary<string, string> linkedItemTranslations =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private HashSet<string> lockableGlossaryKeys =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1164,7 +1357,8 @@ namespace MapleOverlay
             translationDirection.Dock = DockStyle.Fill;
             translationDirection.Margin = new Padding(0, 8, 6, 7);
             translationDirection.Items.AddRange(new object[] {
-                "外语 → 中文（看聊天）", "中文 → English（发消息）", "中文 → Español（发消息）"
+                "外语 → 中文（看聊天）", "中文 → English（发消息）",
+                "中文 → Español（发消息）", "中文 → 한국어（发消息）"
             });
             translationDirection.SelectedIndex = LoadTranslationDirection();
             translationDirection.SelectedIndexChanged += delegate {
@@ -1329,7 +1523,8 @@ namespace MapleOverlay
                 using (UserSettingsSection key = UserSettings.Open(@"Software\FengYuMu\AIChat"))
                 {
                     int value = key == null ? 0 : Convert.ToInt32(key.GetValue("TranslationDirection", 0));
-                    return value >= 0 && value <= 2 ? value : 0;
+                    // 0 外语→中文, 1 中文→English, 2 中文→Español, 3 中文→한국어
+                    return value >= 0 && value <= 3 ? value : 0;
                 }
             }
             catch { return 0; }
@@ -1349,6 +1544,7 @@ namespace MapleOverlay
         {
             if (directionIndex == 1) return "英语";
             if (directionIndex == 2) return "拉美西班牙语";
+            if (directionIndex == 3) return "韩语";
             return "简体中文";
         }
 
@@ -1361,6 +1557,7 @@ namespace MapleOverlay
         {
             if (directionIndex == 1) return "English";
             if (directionIndex == 2) return "Español";
+            if (directionIndex == 3) return "한국어";
             return "中文";
         }
 
@@ -1437,7 +1634,7 @@ namespace MapleOverlay
             chatRegion = region;
             if (changed)
             {
-                previousChatFrame.Clear(); chatContinuity.Reset();
+                previousChatFrame.Clear(); previousChatStyles.Clear(); chatContinuity.Reset();
                 recentChatFrames.Clear();
                 pendingChatLines.Clear();
             }
@@ -1449,7 +1646,7 @@ namespace MapleOverlay
         internal void OnCaptureGeometryChanged(Rectangle region)
         {
             RenewChatCancellation();
-            previousChatFrame.Clear(); chatContinuity.Reset(); recentChatFrames.Clear(); pendingChatLines.Clear();
+            previousChatFrame.Clear(); previousChatStyles.Clear(); chatContinuity.Reset(); recentChatFrames.Clear(); pendingChatLines.Clear();
             firstLiveCapture = true;
             chatRegion = region;
             if (!IsDisposed) status.Text = "游戏窗口变化，已取消旧画面；聊天区域将自动同步";
@@ -1504,6 +1701,27 @@ namespace MapleOverlay
             return true;
         }
 
+        // A coloured banner row keeps the same screen position while its OCR text drifts by
+        // a character or two. Remembering the last accepted text per row lets the queue drop
+        // that echo without blocking a player who genuinely repeats a message later.
+        private readonly Dictionary<int, KeyValuePair<string, DateTime>> recentChatEcho =
+            new Dictionary<int, KeyValuePair<string, DateTime>>();
+        private bool IsChatEcho(string text, int rowIndex)
+        {
+            if (rowIndex < 0) return false;
+            KeyValuePair<string, DateTime> previous;
+            if (!recentChatEcho.TryGetValue(rowIndex, out previous)) return false;
+            if ((DateTime.UtcNow - previous.Value).TotalSeconds > 2.5) return false;
+            string current = TranslationStore.Normalize(text);
+            string earlier = TranslationStore.Normalize(previous.Key);
+            if (current.Length == 0 || earlier.Length == 0) return false;
+            if (String.Equals(current, earlier, StringComparison.Ordinal)) return true;
+            int limit = Math.Min(current.Length, earlier.Length);
+            int common = 0;
+            while (common < limit && current[common] == earlier[common]) common++;
+            return common >= Math.Min(24, limit * 8 / 10);
+        }
+
         internal async Task<bool> PrepareForScreenshotCaptureAsync()
         {
             screenshotCaptureSuspendCount++;
@@ -1556,8 +1774,15 @@ namespace MapleOverlay
             // QQ or another application after the settings page is clicked.
             if (overlay == null || !overlay.TryGetMapleWindowBounds(out game))
             {
-                status.Text = "未找到可用的 MapleStory 窗口";
-                status.Text = "请先启动 MapleStory 并切换为窗口模式，再框选游戏聊天区。";
+                // 以前这句话把「全屏」和「没找到窗口」混成一句「请切换为窗口模式」，
+                // 结果真窗口化的人照着改也改不好。现在按 tracker 给的原因分开说。
+                string why = overlay == null ? "" : (overlay.MapleLockDiagnostic ?? "");
+                if (why.Contains("全屏"))
+                    status.Text = "检测到全屏的 MapleStory，独占全屏截不了图。切成窗口（别最大化，四周留点桌面），再点「聊天框位置」。";
+                else if (why.Contains("无法唯一判断"))
+                    status.Text = why;
+                else
+                    status.Text = "没找到 MapleStory 窗口。先开游戏（窗口化、别最大化），再点「聊天框位置」。";
                 return;
             }
             try
@@ -1577,7 +1802,7 @@ namespace MapleOverlay
                     }
                     chatRegion = selector.SelectedScreenRegion;
                     ChatRegionSettings.SaveManual(chatRegion, game);
-                    previousChatFrame.Clear(); chatContinuity.Reset(); recentChatFrames.Clear(); pendingChatLines.Clear();
+                    previousChatFrame.Clear(); previousChatStyles.Clear(); chatContinuity.Reset(); recentChatFrames.Clear(); pendingChatLines.Clear();
                     status.Text = "聊天区已绑定 " + chatRegion.Width + "×" + chatRegion.Height + "｜框内AI翻译，F8跳过";
                 });
             }
@@ -1610,7 +1835,7 @@ namespace MapleOverlay
             RenewChatCancellation();
             droppedChatLines = 0;
             liveButton.Text = "停止实时翻译";
-            previousChatFrame.Clear(); chatContinuity.Reset();
+            previousChatFrame.Clear(); previousChatStyles.Clear(); chatContinuity.Reset();
             recentChatFrames.Clear();
             pendingChatLines.Clear();
             firstLiveCapture = true;
@@ -1646,35 +1871,64 @@ namespace MapleOverlay
                 if (sessionVersion != liveSessionVersion || (!forceOnce && !live)) return;
                 // OcrResult.Text may flatten unrelated visual rows into one sentence.
                 // Preserve the OCR engine's physical line boundaries for chat parsing.
-                List<string> lines = ParseChatLines(capture.PhysicalLineText());
-                List<string> newLines = GetNewChatLines(previousChatFrame, lines);
+                List<int> lineRows = new List<int>();
+                List<string> lines = ParseChatLines(capture.PhysicalLineText(), lineRows);
+                // Resolve every parsed message against its own physical OCR row before
+                // frame differencing. The row index and resolved style are carried all
+                // the way to publication; duplicate text is never re-found by count.
+                List<ChatVisualStyle> lineStyles = new List<ChatVisualStyle>();
+                for (int index = 0; index < lines.Count; index++)
+                {
+                    int row = index < lineRows.Count ? lineRows[index] : -1;
+                    lineStyles.Add(capture.StyleForRow(row));
+                }
+                List<string> priorFrame = previousChatFrame;
+                List<ChatVisualStyle> priorStyles = previousChatStyles;
+                List<int> newIndices = GetNewChatLineIndices(priorFrame, lines);
                 bool advanceFrame;
-                newLines = chatContinuity.Resolve(previousChatFrame, lines, newLines, SameChatLine, out advanceFrame);
+                newIndices = chatContinuity.ResolveIndices(priorFrame, lines, newIndices,
+                    SameChatLine, out advanceFrame);
                 if (firstLiveCapture && lines.Count > 0)
                 {
                     firstLiveCapture = false;
                     int first = Math.Max(0, lines.Count - 2);
-                    newLines = lines.GetRange(first, lines.Count - first);
+                    newIndices = new List<int>();
+                    for (int index = first; index < lines.Count; index++) newIndices.Add(index);
                 }
-                newLines = SuppressRecentOcrReappearances(recentChatFrames,
-                    previousChatFrame, lines, newLines);
+                newIndices = SuppressRecentOcrReappearanceIndices(recentChatFrames,
+                    priorFrame, lines, newIndices);
+                bool sourceChanged;
+                newIndices = AddSourceChangedChatLineIndices(priorFrame, priorStyles, lines,
+                    lineStyles, newIndices, out sourceChanged);
+                if (sourceChanged) advanceFrame = true;
                 if (advanceFrame)
                 {
                     previousChatFrame = lines;
+                    previousChatStyles = lineStyles;
                     recentChatFrames.Add(new List<string>(lines));
                     while (recentChatFrames.Count > 3) recentChatFrames.RemoveAt(0);
                 }
+                newIndices.Sort();
                 int queuedBefore = pendingChatLines.Count;
                 // Frame differencing already preserves genuine repeated messages while
                 // suppressing a static OCR frame. Text-based queue filtering would swallow
                 // a real duplicate sent while the first copy is still being translated.
-                foreach (string line in newLines)
+                // Coloured speaker banners are the exception: their OCR text jitters between
+                // frames, so the same line looked new forever and was re-translated again
+                // and again. Treat a near-identical row at the same position within two and
+                // a half seconds as an echo of the line already queued.
+                foreach (int index in newIndices)
                 {
-                    ChatVisualStyle visualStyle = capture.FindStyle(line);
+                    if (index < 0 || index >= lines.Count) continue;
+                    string line = lines[index];
+                    ChatVisualStyle visualStyle = lineStyles[index];
+                    int rowIndex = index < lineRows.Count ? lineRows[index] : -1;
                     if (!IsUsefulChatLine(line) ||
                         IsIgnoredSystemBroadcast(line, visualStyle)) continue;
+                    if (IsChatEcho(line, rowIndex)) continue;
+                    recentChatEcho[rowIndex] = new KeyValuePair<string, DateTime>(line, DateTime.UtcNow);
                     pendingChatLines.Enqueue(new PendingChatLine {
-                        Text = line, Style = visualStyle
+                        Text = line, Style = visualStyle, RowIndex = rowIndex
                     });
                     while (pendingChatLines.Count > MaximumPendingChatLines)
                     {
@@ -1685,7 +1939,8 @@ namespace MapleOverlay
                 {
                     lastChatDiagnosticUtc = DateTime.UtcNow;
                     Program.LogRuntimeEvent("chat-capture", "session=" + sessionVersion + " live=" + live +
-                        " rawLines=" + capture.Lines.Count + " lines=" + lines.Count + " candidates=" + newLines.Count +
+                        " rawLines=" + capture.Lines.Count + " rows=" + lineRows.Count +
+                        " lines=" + lines.Count + " candidates=" + newIndices.Count +
                         " queued=" + pendingChatLines.Count + " advancing=" + advanceFrame +
                         " regionWidth=" + chatRegion.Width + " regionHeight=" + chatRegion.Height);
                     if (!translateBusy && pendingChatLines.Count == 0)
@@ -1715,7 +1970,7 @@ namespace MapleOverlay
                     OnlineAiSettings online = OnlineAiSettings.Load();
                     cancellationToken.ThrowIfCancellationRequested();
                     if (sessionVersion != liveSessionVersion) return;
-                    int batchLimit = forceOnce || !online.IsReady ? 1 : 3;
+                    int batchLimit = forceOnce || !online.IsReady ? 1 : OnlineAiClient.MaxBatchItems;
                     List<PreparedChatLine> batch = new List<PreparedChatLine>();
                     Dictionary<string, Task<ChatTranslationOutcome>> tasksByCacheKey =
                         new Dictionary<string, Task<ChatTranslationOutcome>>(StringComparer.Ordinal);
@@ -1726,53 +1981,138 @@ namespace MapleOverlay
                         { droppedChatLines++; continue; }
                         string speakerPrefix, message;
                         SplitSpeaker(pending.Text, out speakerPrefix, out message);
-                        string cleanedMessage = NormalizeCommonChatOcr(message);
+                        Dictionary<string, string> itemTokens;
+                        string itemProtected = ProtectLinkedItemNames(message, linkedItemTranslations, out itemTokens);
+                        string cleanedMessage = ChatSlangNormalizer.Normalize(NormalizeCommonChatOcr(itemProtected), System.IO.Path.GetDirectoryName(dictionaryPath));
                         Dictionary<string, string> nameTokens;
                         string protectedMessage = ProtectPlayerNames(cleanedMessage, out nameTokens);
+                        foreach (KeyValuePair<string, string> item in itemTokens) nameTokens[item.Key] = item.Value;
                         PreparedChatLine prepared = new PreparedChatLine {
                             Pending = pending,
                             Source = pending.Text,
                             SpeakerPrefix = speakerPrefix,
-                            NameTokens = nameTokens
+                            NameTokens = nameTokens,
+                            Style = pending.Style,
+                            RowIndex = pending.RowIndex
                         };
                         prepared.Untranslated = protectedMessage;
+                        // A line identical to one of the last three originals is never sent
+                        // to the AI again: OCR re-reads and repeated system notices reuse the
+                        // translation the matching earlier line produced.
+                        string recentKey = TranslationStore.Normalize(protectedMessage);
+                        foreach (PreparedChatLine recent in recentChatLines)
+                        {
+                            if (recent == null || String.IsNullOrEmpty(recent.Untranslated)) continue;
+                            if (TranslationStore.Normalize(recent.Untranslated) != recentKey) continue;
+                            prepared.DuplicateOf = recent;
+                            break;
+                        }
+                        recentChatLines.Insert(0, prepared);
+                        while (recentChatLines.Count > 3) recentChatLines.RemoveAt(3);
+                        if (prepared.DuplicateOf != null)
+                            prepared.Translated = prepared.DuplicateOf.Translated;
                         if (ChatBoundaryPolicy.HasUnresolvedSpeaker(cleanedMessage))
                         {
                             prepared.Translated = null;
                             prepared.Failure = "聊天分句未确认，暂未发送给 AI；请等待下一帧或检查聊天选区。";
                             batch.Add(prepared); continue;
                         }
-                        if (!TryKnownChatIntentTranslation(protectedMessage, out prepared.Translated) &&
+                        if (String.IsNullOrEmpty(prepared.Translated) && prepared.DuplicateOf == null &&
+                            !TryKnownChatIntentTranslation(protectedMessage, out prepared.Translated) &&
                             !TryExactGlossaryTranslation(protectedMessage, out prepared.Translated))
                         {
                             const string targetLanguage = "简体中文";
-                            prepared.CacheKey = targetLanguage + "|" +
-                                NormalizeChatPhrase(cleanedMessage);
+                            string glossary = BuildGlossaryForTarget(protectedMessage,
+                                targetLanguage);
+                            // Bind the cache/request context to the exact linked names,
+                            // even when two messages have the same placeholder layout.
+                            foreach (KeyValuePair<string, string> item in itemTokens)
+                                glossary += "\n" + item.Key + " = " + item.Value;
+                            prepared.CacheKey = OnlineAiProtocol.BuildChatCacheKey(online.Endpoint,
+                                online.Model, targetLanguage, protectedMessage, glossary);
                             bool cached = translationCache.TryGetValue(prepared.CacheKey, out prepared.Translated);
                             if (cached && !IsPlausibleChatTranslationForTarget(protectedMessage, prepared.Translated, targetLanguage))
                             { ForgetTranslation(prepared.CacheKey); cached = false; prepared.Translated = null; }
                             if (!cached)
                             {
-                                Task<ChatTranslationOutcome> existingTask;
-                                if (!tasksByCacheKey.TryGetValue(prepared.CacheKey,
-                                    out existingTask))
-                                {
-                                    string glossary = BuildGlossaryForTarget(protectedMessage,
-                                        targetLanguage);
-                                    string sourceLanguage = DetectChatSourceLanguage(cleanedMessage);
-                                    existingTask = RequestChatTranslationAsync(protectedMessage,
-                                        sourceLanguage, targetLanguage, glossary, cancellationToken);
-                                    tasksByCacheKey[prepared.CacheKey] = existingTask;
-                                }
-                                prepared.TranslationTask = existingTask;
+                                prepared.PendingTranslation = protectedMessage;
+                                prepared.TranslationGlossary = glossary;
                                 prepared.CacheAfterTranslation = true;
                             }
                         }
                         batch.Add(prepared);
                     }
 
-                    if (tasksByCacheKey.Count > 0)
-                        await Task.WhenAll(new List<Task<ChatTranslationOutcome>>(tasksByCacheKey.Values));
+                    // Translate this frame as one numbered request. One reply per line is the
+                    // whole point: a single request is much cheaper than N, and the strict
+                    // index check keeps a shifted answer from ever reaching the overlay.
+                    List<PreparedChatLine> batchToTranslate = new List<PreparedChatLine>();
+                    foreach (PreparedChatLine candidate in batch)
+                        if (candidate.Translated == null && !String.IsNullOrEmpty(candidate.PendingTranslation))
+                            batchToTranslate.Add(candidate);
+                    if (batchToTranslate.Count > 0)
+                    {
+                        string batchTargetLanguage = "简体中文";
+                        StringBuilder mergedGlossary = new StringBuilder();
+                        foreach (PreparedChatLine candidate in batchToTranslate)
+                        {
+                            if (String.IsNullOrEmpty(candidate.TranslationGlossary)) continue;
+                            if (mergedGlossary.Length > 0) mergedGlossary.Append('\n');
+                            mergedGlossary.Append(candidate.TranslationGlossary);
+                        }
+                        bool batchFailed = false;
+                        string fallbackReason = "";
+                        try
+                        {
+                            List<string> texts = new List<string>();
+                            foreach (PreparedChatLine candidate in batchToTranslate) texts.Add(candidate.PendingTranslation);
+                            List<string> batchResults = await OnlineAiClient.TranslateBatchAsync(online, texts,
+                                batchTargetLanguage, mergedGlossary.ToString(), cancellationToken);
+                            for (int index = 0; index < batchToTranslate.Count && index < batchResults.Count; index++)
+                            {
+                                string value = batchResults[index];
+                                if (batchTargetLanguage.IndexOf("中文", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    value = ChatTextRules.ToSimplifiedChinese(value);
+                                batchToTranslate[index].Translated = value;
+                            }
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex)
+                        {
+                            // A malformed batch never reaches the overlay, but one truncated
+                            // reply (finish_reason=length) must not cost every line in the
+                            // frame: fall back to one request per line before giving up.
+                            batchFailed = true;
+                            fallbackReason = OnlineAiClient.DescribeFailure(ex, online);
+                        }
+                        if (batchFailed)
+                        {
+                            int consecutiveFailures = 0;
+                            foreach (PreparedChatLine candidate in batchToTranslate)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                // A dead provider must not cost one timeout per line
+                                // (30 lines x 12s looked like the app had frozen).
+                                if (consecutiveFailures >= 4) { candidate.Failure = fallbackReason; continue; }
+                                try
+                                {
+                                    string single = await OnlineAiClient.TranslateAsync(online,
+                                        candidate.PendingTranslation, batchTargetLanguage,
+                                        candidate.TranslationGlossary ?? "", cancellationToken);
+                                    if (batchTargetLanguage.IndexOf("中文", StringComparison.OrdinalIgnoreCase) >= 0)
+                                        single = ChatTextRules.ToSimplifiedChinese(single);
+                                    candidate.Translated = single;
+                                    consecutiveFailures = 0;
+                                }
+                                catch (OperationCanceledException) { throw; }
+                                catch (Exception)
+                                {
+                                    candidate.Failure = fallbackReason;
+                                    consecutiveFailures++;
+                                }
+                            }
+                        }
+                    }
                     if (sessionVersion != liveSessionVersion || (!forceOnce && !live)) return;
 
                     int failedTranslations = 0; string batchFailure = "";
@@ -1785,6 +2125,8 @@ namespace MapleOverlay
                             ChatTranslationOutcome outcome = prepared.TranslationTask.Result;
                             prepared.Translated = outcome.Text; prepared.Failure = outcome.Failure;
                         }
+                        if (String.IsNullOrEmpty(prepared.Translated) && prepared.DuplicateOf != null)
+                            prepared.Translated = prepared.DuplicateOf.Translated;
                         if (!PublishPreparedChatLine(prepared)) { failedTranslations++; batchFailure = prepared.Failure; }
                     }
                     status.Text = (pendingChatLines.Count == 0 ? "本批处理完成" : "正在翻译，剩余 " + pendingChatLines.Count + " 条") +
@@ -1815,11 +2157,18 @@ namespace MapleOverlay
             return outcome.Text;
         }
 
-        private async Task<ChatTranslationOutcome> RequestChatTranslationAsync(string source,
+        private Task<ChatTranslationOutcome> RequestChatTranslationAsync(string source,
             string sourceLanguage, string targetLanguage, string glossary, CancellationToken cancellationToken)
         {
+            return RequestChatTranslationAsync(OnlineAiSettings.Load(), source,
+                sourceLanguage, targetLanguage, glossary, cancellationToken);
+        }
+
+        private async Task<ChatTranslationOutcome> RequestChatTranslationAsync(OnlineAiSettings online,
+            string source, string sourceLanguage, string targetLanguage, string glossary,
+            CancellationToken cancellationToken)
+        {
             cancellationToken.ThrowIfCancellationRequested();
-            OnlineAiSettings online = OnlineAiSettings.Load();
             ChatTranslationOutcome outcome = new ChatTranslationOutcome { Provider = online.Provider };
             if (!online.IsReady) { outcome.Failure = online.NotReadyReason; return outcome; }
             try
@@ -1842,20 +2191,32 @@ namespace MapleOverlay
             return outcome;
         }
 
+        private static string DiagnosticExcerpt(string value)
+        {
+            string text = Regex.Replace(value ?? "", @"\s+", " ").Trim();
+            return text.Length <= 40 ? text : text.Substring(0, 40) + "…";
+        }
+
         private bool PublishPreparedChatLine(PreparedChatLine prepared)
         {
+            ChatVisualStyle style = prepared.Style;
+            if (style == null && prepared.Pending != null) style = prepared.Pending.Style;
+            if (style == null) style = ChatVisualStyle.Default;
             if (!IsPlausibleChatTranslationForTarget(prepared.Untranslated, prepared.Translated, "简体中文"))
             {
                 ForgetTranslation(prepared.CacheKey);
                 if (String.IsNullOrEmpty(prepared.Failure)) prepared.Failure = "未取得有效中文译文；原文保留在上方。";
-                AppendTranslation(prepared.Source, prepared.Failure, prepared.Pending.Style, "未翻译", false);
-                Program.LogRuntimeEvent("chat-translation-result", "success=false");
+                AppendTranslation(prepared.Source, prepared.Failure, style, "未翻译", false);
+                Program.LogRuntimeEvent("chat-translation-result", "success=false row=" + prepared.RowIndex +
+                    " reason=" + (prepared.Failure ?? "") +
+                    " src=" + DiagnosticExcerpt(prepared.Untranslated) +
+                    " out=" + DiagnosticExcerpt(prepared.Translated));
                 return false;
             }
             if (prepared.CacheAfterTranslation) RememberTranslation(prepared.CacheKey, prepared.Translated);
             string translated = RestorePlayerNames(prepared.Translated, prepared.NameTokens);
-            AppendTranslation(prepared.Source, prepared.SpeakerPrefix + translated, prepared.Pending.Style);
-            Program.LogRuntimeEvent("chat-translation-result", "success=true");
+            AppendTranslation(prepared.Source, prepared.SpeakerPrefix + translated, style);
+            Program.LogRuntimeEvent("chat-translation-result", "success=true row=" + prepared.RowIndex);
             return true;
         }
 
@@ -1874,7 +2235,20 @@ namespace MapleOverlay
         {
             List<string> added = new List<string>();
             if (current == null || current.Count == 0) return added;
-            if (previous == null || previous.Count == 0) { added.AddRange(current); return added; }
+            foreach (int index in GetNewChatLineIndices(previous, current))
+                if (index >= 0 && index < current.Count) added.Add(current[index]);
+            return added;
+        }
+
+        internal static List<int> GetNewChatLineIndices(List<string> previous, List<string> current)
+        {
+            List<int> added = new List<int>();
+            if (current == null || current.Count == 0) return added;
+            if (previous == null || previous.Count == 0)
+            {
+                for (int i = 0; i < current.Count; i++) added.Add(i);
+                return added;
+            }
             int bestOverlap = 0;
             int maximum = Math.Min(previous.Count, current.Count);
             for (int overlap = maximum; overlap >= 1; overlap--)
@@ -1886,25 +2260,26 @@ namespace MapleOverlay
             }
             if (bestOverlap > 0)
             {
-                for (int i = bestOverlap; i < current.Count; i++) added.Add(current[i]);
+                for (int i = bestOverlap; i < current.Count; i++) added.Add(i);
                 return added;
             }
             // OCR may alter one old character between frames. Use the newest stable anchor,
             // then enqueue only the suffix after it instead of waiting for many later lines.
-            int anchor = -1;
-            for (int i = 0; i < current.Count; i++)
-                for (int j = previous.Count - 1; j >= 0; j--)
-                    if (SameChatLine(previous[j], current[i])) { anchor = i; break; }
+            // Strict LCS keeps the order. The previous scan accepted any row that matched
+            // anywhere in the prior frame, so a repeated line above a new one became the
+            // anchor and the genuinely new row above it was dropped. LCS can only match
+            // in sequence, which is what a scrolling chat window actually produces.
+            int anchor = LastMatchedRow(previous, current);
             if (anchor >= 0)
             {
-                for (int i = anchor + 1; i < current.Count; i++) added.Add(current[i]);
+                for (int i = anchor + 1; i < current.Count; i++) added.Add(i);
             }
             else if (current.Count > previous.Count)
             {
                 // With no reliable anchor, only a growing chat frame proves that something
                 // was appended. A same-size but OCR-noisy frame is not new content.
                 int appendCount = Math.Min(current.Count - previous.Count, current.Count);
-                for (int i = current.Count - appendCount; i < current.Count; i++) added.Add(current[i]);
+                for (int i = current.Count - appendCount; i < current.Count; i++) added.Add(i);
             }
             return added;
         }
@@ -1917,20 +2292,66 @@ namespace MapleOverlay
             if (candidates == null || candidates.Count == 0) return filtered;
             foreach (string candidate in candidates)
             {
-                int previousCount = CountSimilarChatLines(previous, candidate);
-                int currentCount = CountSimilarChatLines(current, candidate);
-                int olderMaximum = 0;
-                if (recentFrames != null)
-                    foreach (List<string> frame in recentFrames)
-                        olderMaximum = Math.Max(olderMaximum,
-                            CountSimilarChatLines(frame, candidate));
-                // One OCR miss must not make an older line look newly appended. A genuine
-                // repeated post raises the occurrence count and therefore still passes.
-                if (previousCount == 0 && olderMaximum > 0 &&
-                    currentCount <= olderMaximum) continue;
+                if (IsRecentOcrReappearance(recentFrames, previous, current, candidate))
+                    continue;
                 filtered.Add(candidate);
             }
             return filtered;
+        }
+
+        // Last row of `current` that participates in a longest-common-subsequence with
+        // `previous`. Every row after it is new; -1 means the whole frame is new.
+        private static int LastMatchedRow(List<string> previous, List<string> current)
+        {
+            int rows = previous.Count, columns = current.Count;
+            if (rows == 0 || columns == 0) return -1;
+            int[,] lcs = new int[rows + 1, columns + 1];
+            for (int i = 1; i <= rows; i++)
+                for (int j = 1; j <= columns; j++)
+                    lcs[i, j] = SameChatLine(previous[i - 1], current[j - 1])
+                        ? lcs[i - 1, j - 1] + 1
+                        : Math.Max(lcs[i - 1, j], lcs[i, j - 1]);
+            int a = rows, b = columns, last = -1;
+            while (a > 0 && b > 0)
+            {
+                if (SameChatLine(previous[a - 1], current[b - 1]))
+                { if (b - 1 > last) last = b - 1; a--; b--; }
+                else if (lcs[a - 1, b] >= lcs[a, b - 1]) a--;
+                else b--;
+            }
+            return last;
+        }
+
+        internal static List<int> SuppressRecentOcrReappearanceIndices(
+            IList<List<string>> recentFrames, List<string> previous, List<string> current,
+            List<int> candidates)
+        {
+            List<int> filtered = new List<int>();
+            if (current == null || candidates == null || candidates.Count == 0) return filtered;
+            foreach (int index in candidates)
+            {
+                if (index < 0 || index >= current.Count) continue;
+                if (IsRecentOcrReappearance(recentFrames, previous, current, current[index]))
+                    continue;
+                filtered.Add(index);
+            }
+            return filtered;
+        }
+
+        private static bool IsRecentOcrReappearance(IList<List<string>> recentFrames,
+            List<string> previous, List<string> current, string candidate)
+        {
+            int previousCount = CountSimilarChatLines(previous, candidate);
+            int currentCount = CountSimilarChatLines(current, candidate);
+            int olderMaximum = 0;
+            if (recentFrames != null)
+                foreach (List<string> frame in recentFrames)
+                    olderMaximum = Math.Max(olderMaximum,
+                        CountSimilarChatLines(frame, candidate));
+            // One OCR miss must not make an older line look newly appended. A genuine
+            // repeated post raises the occurrence count and therefore still passes.
+            return previousCount == 0 && olderMaximum > 0 &&
+                currentCount <= olderMaximum;
         }
 
         private static int CountSimilarChatLines(List<string> lines, string target)
@@ -1939,6 +2360,199 @@ namespace MapleOverlay
             int count = 0;
             foreach (string line in lines) if (SameChatLine(line, target)) count++;
             return count;
+        }
+
+        internal static bool StyleSourceChanged(ChatVisualStyle previous, ChatVisualStyle current)
+        {
+            if (previous == null || current == null) return false;
+            if (previous.HasBackground != current.HasBackground) return true;
+            if (previous.Kind != current.Kind) return true;
+            if (previous.Category == current.Category) return false;
+            // Resolving an earlier Unknown is not proof that the same message moved
+            // to a different channel; a known category replacing another is.
+            return previous.Category != ChatSourceCategory.Unknown &&
+                current.Category != ChatSourceCategory.Unknown;
+        }
+
+        // Row-index form for the live queue. Previous/current rows are aligned
+        // as an ordered sequence so a retained duplicate can move up after a
+        // scroll without being mistaken for a new occurrence of the same text.
+        internal static List<int> AddSourceChangedChatLineIndices(List<string> previous,
+            List<ChatVisualStyle> previousStyles, List<string> current,
+            List<ChatVisualStyle> currentStyles, List<int> candidates, out bool changed)
+        {
+            changed = false;
+            List<int> result = new List<int>();
+            if (current == null) return result;
+            HashSet<int> resultSet = new HashSet<int>();
+            bool[] currentCandidates = new bool[current.Count];
+            if (candidates != null)
+                foreach (int index in candidates)
+                    if (index >= 0 && index < current.Count)
+                    {
+                        resultSet.Add(index);
+                        currentCandidates[index] = true;
+                    }
+            if (previous == null || previous.Count == 0 || current.Count == 0 ||
+                previousStyles == null || currentStyles == null ||
+                previousStyles.Count != previous.Count || currentStyles.Count != current.Count)
+                return BuildIndexList(resultSet);
+
+            List<ChatRowPair> aligned = AlignChatRows(previous, previousStyles, current,
+                currentStyles, currentCandidates);
+            int[] currentToPrevious = new int[current.Count];
+            for (int index = 0; index < currentToPrevious.Length; index++)
+                currentToPrevious[index] = -1;
+            foreach (ChatRowPair pair in aligned)
+            {
+                if (pair.Current < 0 || pair.Current >= current.Count) continue;
+                currentToPrevious[pair.Current] = pair.Previous;
+            }
+
+            // Candidates aligned to a retained row are old screen content, not a
+            // new message. Drop them; keep new rows and true source changes.
+            List<int> filtered = new List<int>();
+            foreach (int index in resultSet) filtered.Add(index);
+            filtered.Sort();
+            resultSet.Clear();
+            foreach (int index in filtered)
+            {
+                int before = currentToPrevious[index];
+                if (before >= 0 && !StyleSourceChanged(previousStyles[before],
+                    currentStyles[index]))
+                    continue;
+                resultSet.Add(index);
+            }
+
+            foreach (ChatRowPair pair in aligned)
+            {
+                if (pair.Previous < 0 || pair.Previous >= previous.Count) continue;
+                if (pair.Current < 0 || pair.Current >= current.Count) continue;
+                if (!StyleSourceChanged(previousStyles[pair.Previous],
+                    currentStyles[pair.Current])) continue;
+                if (resultSet.Add(pair.Current)) changed = true;
+            }
+
+            // A genuinely new same-text copy may appear at a different source while
+            // the previous copy is still on screen. It is not a retained row and
+            // must not be swallowed by a same-text occurrence count.
+            for (int currentIndex = 0; currentIndex < current.Count; currentIndex++)
+            {
+                if (currentToPrevious[currentIndex] >= 0 ||
+                    resultSet.Contains(currentIndex)) continue;
+                for (int previousIndex = 0; previousIndex < previous.Count; previousIndex++)
+                {
+                    if (!SameChatRowText(previous[previousIndex], current[currentIndex]))
+                        continue;
+                    if (!StyleSourceChanged(previousStyles[previousIndex],
+                        currentStyles[currentIndex])) continue;
+                    if (resultSet.Add(currentIndex)) changed = true;
+                    break;
+                }
+            }
+            return BuildIndexList(resultSet);
+        }
+
+        private sealed class ChatRowPair
+        {
+            internal int Previous;
+            internal int Current;
+        }
+
+        private static List<int> BuildIndexList(HashSet<int> values)
+        {
+            List<int> result = new List<int>(values);
+            result.Sort();
+            return result;
+        }
+
+        // Ordered sequence alignment. Same-source pairs score much higher than a
+        // changed-source pair, so a retained row that moved up is matched to its
+        // old row instead of pairing with an earlier duplicate of the same text.
+        private static List<ChatRowPair> AlignChatRows(List<string> previous,
+            List<ChatVisualStyle> previousStyles, List<string> current,
+            List<ChatVisualStyle> currentStyles, bool[] currentCandidates)
+        {
+            List<ChatRowPair> pairs = new List<ChatRowPair>();
+            if (previous == null || current == null || previous.Count == 0 ||
+                current.Count == 0) return pairs;
+            int previousCount = previous.Count, currentCount = current.Count;
+            int[,] best = new int[previousCount + 1, currentCount + 1];
+            byte[,] choice = new byte[previousCount + 1, currentCount + 1];
+            for (int previousIndex = 1; previousIndex <= previousCount; previousIndex++)
+            {
+                for (int currentIndex = 1; currentIndex <= currentCount; currentIndex++)
+                {
+                    int value = best[previousIndex - 1, currentIndex];
+                    byte pick = 0;
+                    if (best[previousIndex, currentIndex - 1] > value)
+                    {
+                        value = best[previousIndex, currentIndex - 1];
+                        pick = 1;
+                    }
+                    if (SameChatRowText(previous[previousIndex - 1],
+                        current[currentIndex - 1]))
+                    {
+                        // Primary score is the row/source match. The small candidate
+                        // penalty only breaks ties in favour of leaving the existing
+                        // new-message row unpaired; combined with the ordered DP it
+                        // also keeps the older duplicate on the retained side.
+                        int pairValue = best[previousIndex - 1, currentIndex - 1] +
+                            ChatRowPairScore(previous[previousIndex - 1],
+                                current[currentIndex - 1],
+                                previousStyles[previousIndex - 1],
+                                currentStyles[currentIndex - 1]) * 1000;
+                        if (currentCandidates != null &&
+                            currentIndex - 1 < currentCandidates.Length &&
+                            currentCandidates[currentIndex - 1]) pairValue--;
+                        if (pairValue > value)
+                        {
+                            value = pairValue;
+                            pick = 2;
+                        }
+                    }
+                    best[previousIndex, currentIndex] = value;
+                    choice[previousIndex, currentIndex] = pick;
+                }
+            }
+            int left = previousCount, right = currentCount;
+            while (left > 0 && right > 0)
+            {
+                byte pick = choice[left, right];
+                if (pick == 2)
+                {
+                    pairs.Add(new ChatRowPair { Previous = left - 1, Current = right - 1 });
+                    left--; right--;
+                }
+                else if (pick == 0) left--;
+                else right--;
+            }
+            pairs.Reverse();
+            return pairs;
+        }
+
+        private static int ChatRowPairScore(string previousText, string currentText,
+            ChatVisualStyle previousStyle, ChatVisualStyle currentStyle)
+        {
+            int score = ChatIdentity(previousText) == ChatIdentity(currentText) ? 12 : 8;
+            if (previousStyle == null || currentStyle == null) return score;
+            if (SameSourceStyle(previousStyle, currentStyle)) return score + 100;
+            if (!StyleSourceChanged(previousStyle, currentStyle)) return score + 80;
+            return score + 40;
+        }
+
+        private static bool SameChatRowText(string previous, string current)
+        {
+            return SameChatLine(previous, current) ||
+                IsSameTranslationSource(previous, current);
+        }
+
+        private static bool SameSourceStyle(ChatVisualStyle previous, ChatVisualStyle current)
+        {
+            if (previous == null || current == null) return false;
+            return previous.Category == current.Category &&
+                previous.Kind == current.Kind &&
+                previous.HasBackground == current.HasBackground;
         }
 
         private static string ChatIdentity(string value)
@@ -1964,6 +2578,7 @@ namespace MapleOverlay
             SplitChatIdentityParts(left, out leftSpeaker, out leftMessage);
             SplitChatIdentityParts(right, out rightSpeaker, out rightMessage);
             if (leftSpeaker.Length > 0 && rightSpeaker.Length > 0 && leftSpeaker != rightSpeaker) return false;
+            if (!SameChatNumericEvidence(leftMessage, rightMessage)) return false;
             string a = ChatIdentity(NormalizeCommonChatOcr(leftMessage));
             string b = ChatIdentity(NormalizeCommonChatOcr(rightMessage));
             if (a == b) return true;
@@ -1979,9 +2594,12 @@ namespace MapleOverlay
         private static void SplitChatIdentityParts(string value, out string speaker, out string message)
         {
             string line = value ?? "";
-            int separator = line.IndexOf(':');
-            int chineseSeparator = line.IndexOf('：');
-            if (separator < 0 || (chineseSeparator >= 0 && chineseSeparator < separator)) separator = chineseSeparator;
+            int separator = -1;
+            foreach (char marker in new char[] { ':', '：', '•', '·' })
+            {
+                int at = line.IndexOf(marker);
+                if (at > 0 && (separator < 0 || at < separator)) separator = at;
+            }
             if (separator > 0)
             {
                 speaker = ChatIdentity(line.Substring(0, separator));
@@ -1992,11 +2610,33 @@ namespace MapleOverlay
 
         private static bool SameChatLine(string left, string right)
         {
+            string leftSpeaker, leftMessage, rightSpeaker, rightMessage;
+            SplitChatIdentityParts(left, out leftSpeaker, out leftMessage);
+            SplitChatIdentityParts(right, out rightSpeaker, out rightMessage);
+            if (!SameChatNumericEvidence(leftMessage, rightMessage)) return false;
             string a = ChatIdentity(left), b = ChatIdentity(right);
             if (a == b) return true;
             int longest = Math.Max(a.Length, b.Length);
             if (longest < 8 || Math.Abs(a.Length - b.Length) > Math.Max(2, longest / 10)) return false;
             return EditDistanceWithin(a, b, Math.Max(2, longest / 10));
+        }
+
+        private static bool SameChatNumericEvidence(string left, string right)
+        {
+            // OCR spelling tolerance must not consume a real change of price, level,
+            // sign, percentage, quantity or an attached unit. This is only for frame
+            // identity; dictionary/template normalization has a separate purpose.
+            const string numeric = @"[+\-−]?\d+(?:[.,]\d+)*(?:\s*[%％]|[A-Za-z]+)?";
+            MatchCollection a = Regex.Matches(left ?? "", numeric);
+            MatchCollection b = Regex.Matches(right ?? "", numeric);
+            if (a.Count != b.Count) return false;
+            for (int index = 0; index < a.Count; index++)
+            {
+                string x = Regex.Replace(a[index].Value, @"\s+", "").Replace('−', '-').Replace('％', '%');
+                string y = Regex.Replace(b[index].Value, @"\s+", "").Replace('−', '-').Replace('％', '%');
+                if (!String.Equals(x, y, StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            return true;
         }
 
         private static bool EditDistanceWithin(string left, string right, int limit)
@@ -2021,21 +2661,58 @@ namespace MapleOverlay
 
         internal static List<string> ParseChatLines(string ocrText)
         {
+            return ParseChatLines(ocrText, null);
+        }
+
+        internal static List<string> ParseChatLines(string ocrText, List<int> rowIndices)
+        {
             List<string> output = new List<string>();
+            if (rowIndices != null) rowIndices.Clear();
             if (String.IsNullOrWhiteSpace(ocrText)) return output;
             string[] physicalLines = ocrText.Replace("\r", "").Split('\n');
             // SHOT/SHOUT and similar message words must never be mistaken for the
             // SHO±9 channel badge. A bare O/0 badge is accepted only with a colon.
             Regex speaker = new Regex(@"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]{2,23}?)(?:(?:C(?:H|W)?[O0A]?\d{1,3}\s*[:：•·]?|SH[O0](?=[0-9@±])[A-Z0-9@±]*\s*[:：•·]?)|\s+(?:C(?:H|W)?[O0A]?\s*\d{1,3}\s*[:：•·]?|C[A-Z0-9]{0,4}\s*[:：•·]|SH[O0](?=[0-9@±])[A-Z0-9@±]*\s*[:：•·]?)|\s+[0-9O@±'’]{1,4}\s*[:：•·]|\s+(?-i:[A-Z])[A-Za-z0-9]{0,2}\s*[:：•·]|\s*[:：•·])\s*", RegexOptions.IgnoreCase);
-            foreach (string sourceLine in physicalLines)
+            for (int rowIndex = 0; rowIndex < physicalLines.Length; rowIndex++)
             {
+                string sourceLine = physicalLines[rowIndex];
                 string line = Regex.Replace(sourceLine.Trim(), @"\s+", " ");
                 if (line.Length < 2) continue;
                 if (IsStructuredUiNoise(line)) continue;
+                // Cross-world chat prints "Name[World-26]>> message". The speaker regex
+                // below only knows channel badges and colons, so these green buddy lines
+                // fell through untranslated. Normalize the shape, then let the common
+                // path split and classify it.
+                Match worldChat = Regex.Match(line,
+                    @"^(?<name>[A-Za-z][A-Za-z0-9_]{2,23})\s*\[[A-Za-z]{2,12}\s*-\s*\d{1,3}\]\s*(?:>>|>\s*>|»|≫)\s*(?<body>.+)$");
+                if (worldChat.Success)
+                {
+                    string worldBody = worldChat.Groups["body"].Value.Trim();
+                    if (worldBody.Length > 0)
+                    {
+                        AddParsedLine(output, rowIndices,
+                            worldChat.Groups["name"].Value + ": " + worldBody, rowIndex);
+                        continue;
+                    }
+                }
+                // The reply/whisper arrow can appear without a world badge ("name<< OK",
+                // "name>> text"). Windows OCR sometimes splits the arrow into two glyphs.
+                Match arrowChat = Regex.Match(line,
+                    @"^(?<name>[A-Za-z][A-Za-z0-9_]{2,23})\s*(?:<<|<\s*<|>>|>\s*>)\s*(?<body>.+)$");
+                if (arrowChat.Success)
+                {
+                    string arrowBody = arrowChat.Groups["body"].Value.Trim();
+                    if (arrowBody.Length > 0)
+                    {
+                        AddParsedLine(output, rowIndices,
+                            arrowChat.Groups["name"].Value + ": " + arrowBody, rowIndex);
+                        continue;
+                    }
+                }
                 string presence;
                 if (TryParseChatPresence(line, out presence))
                 {
-                    output.Add(presence);
+                    AddParsedLine(output, rowIndices, presence, rowIndex);
                     continue;
                 }
                 line = ChatBoundaryPolicy.RepairBadges(RepairChatSpeakerMarker(line));
@@ -2054,7 +2731,8 @@ namespace MapleOverlay
                 if (output.Count > 0 && IsWrappedPseudoSpeaker(output[output.Count - 1], line))
                 {
                     output[output.Count - 1] = output[output.Count - 1] + " " + line;
-                    if (IsCompleteChatNotice(notice)) output.Add("系统公告: " + notice);
+                    if (IsCompleteChatNotice(notice))
+                        AddParsedLine(output, rowIndices, "系统公告: " + notice, rowIndex);
                     continue;
                 }
                 List<Match> matches = new List<Match>();
@@ -2098,12 +2776,27 @@ namespace MapleOverlay
                     int messageEnd = i + 1 < matches.Count ? matches[i + 1].Index : line.Length;
                     string message = line.Substring(messageStart, messageEnd - messageStart).Trim(' ', '-', '>', '|');
                     if (message.Length < 2) continue;
-                    output.Add(name + ": " + message);
+                    AddParsedLine(output, rowIndices, name + ": " + message, rowIndex);
                     }
                 }
-                if (IsCompleteChatNotice(notice)) output.Add("系统公告: " + notice);
+                if (IsCompleteChatNotice(notice))
+                    AddParsedLine(output, rowIndices, "系统公告: " + notice, rowIndex);
             }
             return output;
+        }
+
+        private static void AddParsedLine(List<string> output, List<int> rowIndices,
+            string text, int rowIndex)
+        {
+            output.Add(text);
+            if (rowIndices != null) rowIndices.Add(rowIndex);
+        }
+
+        internal static List<int> ParseChatLineRows(string ocrText)
+        {
+            List<int> rows = new List<int>();
+            ParseChatLines(ocrText, rows);
+            return rows;
         }
 
         private static bool IsCompleteChatNotice(string notice)
@@ -2158,6 +2851,12 @@ namespace MapleOverlay
         {
             string line = Regex.Replace((value ?? "").TrimStart(' ', '•', '·', '-', '*'), @"\s+", " ");
             if (line.Length == 0) return true;
+            // Drop standalone pet auto-potion feedback before wrapped-line joining.
+            // Otherwise it becomes part of the preceding player's body and bypasses
+            // the later system filter. A real "Player: ..." message does not match.
+            if (Regex.IsMatch(line,
+                @"^You are lacking the (?:HP|MP) Potion that your pet is supposed to use[.!！。]?\s*$",
+                RegexOptions.IgnoreCase)) return true;
             return Regex.IsMatch(line,
                 @"^(?:(?:weapon|magic|physical)\s+)?(?:attack|def(?:ense)?|accuracy|avoidability|speed|jump|enhancements?|remaining\s+enhancements?|type|level|job|name|fame|max\s*hp|max\s*mp|str|dex|int|luk|ability\s+points?|skill\s+points?)\s*\.?\s*[:：]",
                 RegexOptions.IgnoreCase) ||
@@ -2830,6 +3529,13 @@ namespace MapleOverlay
         {
             string result = value ?? "";
             result = Regex.Replace(result, @"\bdarksight\b", "Dark Sight", RegexOptions.IgnoreCase);
+            // "attack" and "scroll" are the two words OCR damages most in trade rows:
+            // "attac", "rolls", "sc". Left as-is the model guesses three different
+            // meanings for the same sentence.
+            result = Regex.Replace(result, @"\battac\b", "attack", RegexOptions.IgnoreCase);
+            result = Regex.Replace(result, @"\brolls\b", "scrolls", RegexOptions.IgnoreCase);
+            result = Regex.Replace(result, @"\bsc\b", "scroll", RegexOptions.IgnoreCase);
+            result = Regex.Replace(result, @"\bWOST\b", "WORST", RegexOptions.IgnoreCase);
             result = Regex.Replace(result, @"\bpowerstrike\b", "Power Strike", RegexOptions.IgnoreCase);
             result = Regex.Replace(result, @"\baswell\b", "as well", RegexOptions.IgnoreCase);
             result = Regex.Replace(result, @"\bcmon\b", "come on", RegexOptions.IgnoreCase);
@@ -2850,6 +3556,9 @@ namespace MapleOverlay
                 result = Regex.Replace(result, @"\bBunny\s+[ÉE]ars\b", "Bunny Ears", RegexOptions.IgnoreCase);
                 result = Regex.Replace(result, @"\bmatkæ\b", "matk", RegexOptions.IgnoreCase);
                 result = Regex.Replace(result, @"\bS\s+ear\s+attk\b", "Spear attk", RegexOptions.IgnoreCase);
+                // "Attack" is routinely read as "Mack" in small trade rows ("Bow Mack
+                // Scroll" for Bow Attack Scroll), which then matches no dictionary row.
+                result = Regex.Replace(result, @"\bMack\b", "Attack", RegexOptions.IgnoreCase);
                 result = Regex.Replace(result, @"\bE\s+anded\s+Auto\s+Move\b", "Expanded Auto Move", RegexOptions.IgnoreCase);
             }
             return result.Trim();
@@ -2866,15 +3575,40 @@ namespace MapleOverlay
             string input = (source ?? "").Trim();
             string output = (translation ?? "").Trim();
             if (input.Length == 0 || output.Length == 0) return false;
+            // The prompt tells the model to return the original when it cannot read the row
+            // (romanized text, OCR mush). That is an intentional outcome, not a broken
+            // translation: treating it as a failure made the completeness check reject
+            // every such row and the status line filled up with errors.
+            // Korean rows must still be translated. Echoing the Hangul back is the exact
+            // failure users hit ("어이 키스트" -> "0101" and other non-Chinese output), so it
+            // is checked before the generic "kept the original" acceptance below.
+            bool koreanSource = Regex.IsMatch(input, "[\uac00-\ud7af]");
+            bool chineseTarget = (targetLanguage ?? "").IndexOf("中文", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (koreanSource && chineseTarget && !Regex.IsMatch(output, "[\u3400-\u9fff]")) return false;
+            if (String.Equals(input, output, StringComparison.Ordinal)) return true;
             if (output.IndexOf('\r') >= 0 || output.IndexOf('\n') >= 0) return false;
             if (ChatTextRules.LooksLikeInstructionLeak(output)) return false;
+            foreach (Match token in Regex.Matches(input, @"__FYM_TERM_\d+__"))
+            {
+                int wanted = Regex.Matches(input, Regex.Escape(token.Value)).Count;
+                int found = Regex.Matches(output, Regex.Escape(token.Value), RegexOptions.IgnoreCase).Count;
+                if (found != wanted) return false;
+            }
+            foreach (Match token in Regex.Matches(output, @"__FYM_TERM_\d+__", RegexOptions.IgnoreCase))
+                if (input.IndexOf(token.Value, StringComparison.OrdinalIgnoreCase) < 0) return false;
             int maximum = Math.Max(32, input.Length * 3 + 12);
             if (output.Length > maximum) return false;
             bool targetChinese = (targetLanguage ?? "").IndexOf("中文", StringComparison.OrdinalIgnoreCase) >= 0;
-            if (targetChinese && Regex.Matches(input, "[A-Za-z]").Count >= 3 &&
+            string languageInput = Regex.Replace(input, @"__FYM_(?:PLAYER|TERM)_\d+__", "");
+            if (targetChinese && Regex.Matches(languageInput, "[A-Za-z]").Count >= 3 &&
                 Regex.Matches(output, "[\\u3400-\\u9fff]").Count == 0) return false;
             if (!targetChinese && Regex.Matches(input, "[\\u3400-\\u9fff]").Count >= 2 &&
                 Regex.Matches(output, "[A-Za-zÁÉÍÓÚÜÑáéíóúüñ¿¡]").Count < 2) return false;
+            // A Hangul row must come back in Chinese. "어이 키스트" once produced "0101":
+            // the model treated Korean as OCR mush and echoed a channel number. That is a
+            // failed translation, not a legitimate "kept the original" outcome.
+            if (targetChinese && Regex.IsMatch(input, "[\uac00-\ud7af]") &&
+                !Regex.IsMatch(output, "[\u3400-\u9fff]")) return false;
             // This is a common hallucination for opaque player names and OCR fragments.
             if (Regex.IsMatch(input, @"^[A-Za-z][A-Za-z0-9_]{2,23}$") &&
                 Regex.IsMatch(output, @"^玩家\s*\d+$")) return false;
@@ -2883,25 +3617,50 @@ namespace MapleOverlay
 
         internal static string DetectChatSourceLanguage(string value)
         {
-            int latin = 0, cjk = 0, kana = 0, hangul = 0;
+            int latin = 0, cjk = 0, kana = 0, hangul = 0, spanishMarks = 0;
             foreach (char item in value ?? "")
             {
                 if ((item >= 'A' && item <= 'Z') || (item >= 'a' && item <= 'z')) latin++;
                 else if (item >= '\u4e00' && item <= '\u9fff') cjk++;
                 else if (item >= '\u3040' && item <= '\u30ff') kana++;
                 else if (item >= '\uac00' && item <= '\ud7af') hangul++;
+                else if ("\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00f1\u00c1\u00c9\u00cd\u00d3\u00da\u00dc\u00d1\u00bf\u00a1".IndexOf(item) >= 0)
+                    spanishMarks++;
             }
-            if (latin >= 3 && latin >= cjk + kana + hangul) return "英语";
+            if (latin >= 3 && latin >= cjk + kana + hangul)
+            {
+                // Spanish shares the Latin script, so it has to be separated from English
+                // before the generic Latin answer. Accented letters or inverted marks are
+                // decisive; otherwise two high-frequency Spanish function words are enough.
+                if (spanishMarks > 0 || LooksLikeSpanishWords(value ?? "")) return "西班牙语";
+                return "英语";
+            }
             if (kana > 0) return "日语";
             if (hangul > 0) return "韩语";
             if (cjk > 0) return "中文";
             return "自动识别";
         }
 
+        private static bool LooksLikeSpanishWords(string value)
+        {
+            int hits = 0;
+            foreach (Match match in Regex.Matches(value.ToLowerInvariant(),
+                @"\b(?:que|por|para|con|los|las|una|como|pero|mas|estan|esta|hay|donde|cuanto|alguien|busco|vendo|compro|gracias|hola|nivel|mensaje)\b"))
+            {
+                hits++;
+                if (hits >= 2) return true;
+            }
+            return false;
+        }
+
         internal static bool IsIgnoredSystemBroadcast(string value, ChatVisualStyle style)
         {
             string line = Regex.Replace((value ?? "").Trim(), @"\s+", " ");
             if (line.Length == 0) return false;
+            // Client templates (friend presence, cash-shop draws, level-ups) are not
+            // player sentences: they read the same in every language and translating
+            // them only replaces a familiar notice with a broken one.
+            if (IsSystemTemplateNotice(line)) return true;
             Match prefix = Regex.Match(line, @"^(?<speaker>[^:：]{1,32})[:：]\s*(?<message>.*)$");
             string message = line;
             bool markedSystem = style != null && style.Kind == ChatVisualKind.System;
@@ -2931,6 +3690,33 @@ namespace MapleOverlay
                 @"宠物(?:没有|缺少)(?:hp|mp|生命|魔法)(?:药水|药剂))[.!！。]?$",
                 RegexOptions.IgnoreCase);
             return exactGameWarning && (markedSystem || !prefix.Success);
+        }
+
+        // Match whole client templates, never a keyword inside a player sentence.
+        // The optional speaker prefix is stripped first because OCR sometimes splits
+        // "[Friend] Name has logged in." into "Name: [Friend] has logged in.".
+        internal static bool IsSystemTemplateNotice(string text)
+        {
+            string message = (text ?? "").Trim();
+            if (message.Length == 0) return false;
+            Match prefix = Regex.Match(message, @"^[^:：]{1,32}[:：]\s*(?<body>.+)$");
+            string body = prefix.Success ? prefix.Groups["body"].Value.Trim() : message;
+            if (Regex.IsMatch(body,
+                @"^(?:\[?friends?\]?\s+)?(?:\S+\s+)?has\s+(?:logged|come)\s+(?:in|online|out|offline)\.?$",
+                RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(body,
+                @"^(?:\S+\s+)?has\s+(?:reached|leveled\s+up\s+to|advanced\s+to)\s+(?:level\s+)?\d+\.?$",
+                RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(body,
+                @"^.+?\s+(?:obtained|received)\s+.+?\s+from\s+the\s+.+?(?:crate|box|pack|bundle)!?\s*congrats!?$",
+                RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(body,
+                @"^(?:congrats|congratulations)!\s*.+?\s+(?:obtained|received)\s+",
+                RegexOptions.IgnoreCase)) return true;
+            if (Regex.IsMatch(body,
+                @"^has\s+(?:reached|leveled\s+up\s+to|advanced\s+to)\s+(?:level\s+)?\d+\.?$",
+                RegexOptions.IgnoreCase)) return true;
+            return false;
         }
 
         internal static bool IsUsefulChatLine(string value)
@@ -2972,6 +3758,7 @@ namespace MapleOverlay
                 new List<KeyValuePair<string, string>>();
             HashSet<string> nextOutboundTaskNames =
                 new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> itemKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, HashSet<string>> valuesByEnglish =
                 new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
             List<KeyValuePair<string, string>> loaded = new List<KeyValuePair<string, string>>();
@@ -2984,6 +3771,8 @@ namespace MapleOverlay
                     if (parts.Length < 2 || parts[0].Length < 2 || parts[1].Length == 0) continue;
                     string english = parts[0].Trim(), chinese = parts[1].Trim();
                     string category = parts.Length > 2 ? parts[2].Trim() : "";
+                    if (category.StartsWith("怀旧服-道具#", StringComparison.Ordinal) ||
+                        category.StartsWith("怀旧服-装备#", StringComparison.Ordinal)) itemKeys.Add(english);
                     if (category.StartsWith("怀旧服-聊天多义缩写", StringComparison.Ordinal))
                         nextContextOnlyKeys.Add(english);
                     bool lockableCategory = category.StartsWith("怀旧服-地图", StringComparison.Ordinal) ||
@@ -3047,6 +3836,24 @@ namespace MapleOverlay
             }
             foreach (KeyValuePair<string, string> entry in loaded)
                 if (valuesByEnglish[entry.Key].Count == 1) nextEntries.Add(entry);
+            Dictionary<string, string> nextLinkedItems = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> conflictingLinkedItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, string> entry in loaded)
+            {
+                if (!itemKeys.Contains(entry.Key)) continue;
+                string key = NormalizeLinkedItemName(entry.Key), previous;
+                if (nextLinkedItems.TryGetValue(key, out previous))
+                {
+                    // Two different items can share one English name ("Red Headband" is
+                    // both 红色发箍 and 红色头巾). Dropping the key on conflict removed the
+                    // link from chat protection entirely, so the AI translated the raw
+                    // English name and chat showed a wrong item. Keep the first (packaged)
+                    // translation; later AI/mirror rows only fill names nobody covered.
+                    if (previous != entry.Value) conflictingLinkedItems.Add(key);
+                    continue;
+                }
+                nextLinkedItems[key] = entry.Value;
+            }
             nextEntries.Sort(delegate(KeyValuePair<string, string> left, KeyValuePair<string, string> right) {
                 return right.Key.Length.CompareTo(left.Key.Length);
             });
@@ -3062,6 +3869,7 @@ namespace MapleOverlay
             // Publish only after the entire file has been read and indexed. A failed reload
             // therefore leaves the previous, known-good live glossary untouched.
             glossaryEntries = nextEntries;
+            linkedItemTranslations = nextLinkedItems;
             outboundGlossaryEntries = nextOutboundEntries;
             nextOutboundTasks.Sort(delegate(KeyValuePair<string, string> left,
                 KeyValuePair<string, string> right) {
@@ -3109,7 +3917,41 @@ namespace MapleOverlay
             message = match.Groups[match.Groups.Count - 1].Value;
             string name = Regex.Replace(speakerPrefix, @"^\s*(?:\[[^\]]+\]\s*)?", "");
             name = name.Trim().TrimEnd(':', '：').Trim().Trim('<', '>').Trim();
-            if (name.Length >= 3 && name.Length <= 48) protectedPlayerNames.Add(name);
+            // A MapleStory character name never contains whitespace. Without this rule a
+            // trade line ("wts scroll for shoes: 5m") parses its whole phrase as the
+            // speaker, and that phrase then gets placeholder-protected inside later
+            // messages where it is ordinary prose. Remembered speakers persist across
+            // frames, exactly like the upstream SpeakerMemory.
+            if (name.Length >= 3 && name.Length <= 48 && name.IndexOf(' ') < 0)
+                protectedPlayerNames.Add(name);
+            if (protectedPlayerNames.Count > 512) protectedPlayerNames.Clear();
+        }
+
+        private static string NormalizeLinkedItemName(string value)
+        {
+            // Only spacing/hyphen variants; never remove words, digits or signs.
+            return Regex.Replace((value ?? "").Trim(), @"[\s\-]+", " ").ToLowerInvariant();
+        }
+
+        private static string ProtectLinkedItemNames(string message,
+            Dictionary<string, string> exactNames, out Dictionary<string, string> tokens)
+        {
+            Dictionary<string, string> replacements = new Dictionary<string, string>();
+            string source = message ?? "";
+            int index = 0;
+            string result = Regex.Replace(source, @"\[[^\[\]\r\n]{1,120}\]|【[^【】\r\n]{1,120}】", delegate(Match match) {
+                string name = match.Value.Substring(1, match.Length - 2), chinese;
+                string replacement = match.Value;
+                if (exactNames != null && exactNames.TryGetValue(NormalizeLinkedItemName(name), out chinese))
+                    replacement = match.Value[0] + chinese + match.Value[match.Length - 1];
+                string token;
+                do { token = "__FYM_TERM_" + index++ + "__"; }
+                while (source.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0);
+                replacements[token] = replacement;
+                return token;
+            });
+            tokens = replacements;
+            return result;
         }
 
         private string ProtectPlayerNames(string message, out Dictionary<string, string> tokens)
@@ -3120,9 +3962,10 @@ namespace MapleOverlay
             string result = message; int index = 0;
             foreach (string name in names)
             {
-                if (result.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                string pattern = @"(?<![\p{L}\p{N}_])" + Regex.Escape(name) + @"(?![\p{L}\p{N}_])";
+                if (!Regex.IsMatch(result, pattern, RegexOptions.IgnoreCase)) continue;
                 string token = "__FYM_PLAYER_" + index++ + "__";
-                result = Regex.Replace(result, Regex.Escape(name), token, RegexOptions.IgnoreCase);
+                result = Regex.Replace(result, pattern, token, RegexOptions.IgnoreCase);
                 tokens[token] = name;
             }
             return result;
@@ -3132,7 +3975,7 @@ namespace MapleOverlay
         {
             string result = translation;
             foreach (KeyValuePair<string, string> item in tokens)
-                result = Regex.Replace(result, Regex.Escape(item.Key), item.Value, RegexOptions.IgnoreCase);
+                result = Regex.Replace(result, Regex.Escape(item.Key), delegate(Match ignored) { return item.Value; }, RegexOptions.IgnoreCase);
             return result;
         }
 
@@ -3151,16 +3994,31 @@ namespace MapleOverlay
             string outputLabel, bool showInFloatingWindow)
         {
             if (visualStyle == null) visualStyle = ChatVisualStyle.Default;
+            // Last line of defence: a megaphone row can be re-captured every few seconds
+            // while its OCR spelling changes between frames, so the queue-level duplicate
+            // check may miss it. Never publish the same original+translation twice inside
+            // one short window.
+            if (IsRecentlyPublished(original, translation)) return;
             ChatTranslationRecord record = new ChatTranslationRecord {
                 Original = (original ?? "").Trim(), Translation = (translation ?? "").Trim(),
                 OutputLabel = outputLabel ?? "中文", Style = visualStyle
             };
-            translationHistory.Add(record);
+            bool trimmed = translationHistory.Add(record);
+            AppendChatLog(record);
             if (!categoryFilter.SelectedCategory.HasValue ||
                 visualStyle.Category == categoryFilter.SelectedCategory.Value)
             {
-                if (output.TextLength > 24000) RenderTranslationHistory();
-                else AppendVisibleTranslation(record);
+                // Full re-renders clear and re-append every row, and each appended row
+                // used to scroll the caret. Once the buffer filled, that ran per line and
+                // the history pane scrolled nonstop. Re-render at most about once per
+                // second; otherwise append incrementally.
+                bool due = (DateTime.UtcNow - lastFullRenderUtc).TotalMilliseconds >= 1200;
+                if ((trimmed && due) || output.TextLength > 36000)
+                {
+                    RenderTranslationHistory();
+                    lastFullRenderUtc = DateTime.UtcNow;
+                }
+                else AppendVisibleTranslation(record, true);
             }
             else
                 status.Text = (outputLabel == "未翻译" ? "未翻译记录已归入“" : "新译文已归入“") +
@@ -3174,7 +4032,112 @@ namespace MapleOverlay
             }
         }
 
+        // Published rows remembered for a short window. Broadcasting rows are re-read with
+        // small differences every frame ("[Pure Water] " prefix appears, a tail glues on),
+        // so equality is not enough: a high-similarity match counts as the same line.
+        private sealed class PublishedLine
+        {
+            internal string OriginalKey = "";
+            internal string SpeakerKey = "";
+            internal DateTime At;
+        }
+
+        private readonly List<PublishedLine> recentlyPublished = new List<PublishedLine>();
+
+        private bool IsRecentlyPublished(string original, string translation)
+        {
+            // Compare the message body, not the whole row: a broadcast's speaker prefix is
+            // the part OCR mangles most ("XiYu:" / "XIYI I: O:" / "XiYu 1: 0 ' 01 III:"),
+            // while the body stays identical. Comparing whole rows kept those variants
+            // under the similarity threshold and they were published again.
+            string body = StripSpeakerPrefix(original);
+            string originalKey = TranslationStore.Normalize(body.Length >= 8 ? body : original);
+            if (originalKey.Length < 8) return false;
+            string speakerKey = TranslationStore.Normalize(ExtractSpeakerPrefix(original));
+            DateTime now = DateTime.UtcNow;
+            for (int index = recentlyPublished.Count - 1; index >= 0; index--)
+                if ((now - recentlyPublished[index].At).TotalSeconds > 30)
+                    recentlyPublished.RemoveAt(index);
+            foreach (PublishedLine item in recentlyPublished)
+            {
+                if (item.OriginalKey.Length == 0) continue;
+                float similarity = TranslationStore.TextSimilarity(originalKey, item.OriginalKey);
+                // A broadcast row often glues a neighbouring line onto its tail
+                // ("... devil horns plz" vs "... devil horns plz Pi's Head - 249 EA").
+                // The head of the body identifies the message, so retry on the first 60%.
+                if (similarity < 0.85f)
+                {
+                    int shared = Math.Min(originalKey.Length, item.OriginalKey.Length);
+                    int prefixLength = shared * 3 / 5;
+                    if (prefixLength >= 20)
+                    {
+                        float head = TranslationStore.TextSimilarity(
+                            originalKey.Substring(0, prefixLength),
+                            item.OriginalKey.Substring(0, prefixLength));
+                        if (head >= 0.90f) similarity = head;
+                    }
+                }
+                if (similarity < 0.85f) continue;
+                // The body matches, but two different players can shout the same sentence.
+                // Require the speaker prefix to look like the same speaker too; the floor is
+                // low because OCR rewrites prefixes heavily ("XiYu" -> "XIYI I").
+                float speakerSimilarity = (speakerKey.Length == 0 || item.SpeakerKey.Length == 0)
+                    ? 1.0f : TranslationStore.TextSimilarity(speakerKey, item.SpeakerKey);
+                if (speakerSimilarity >= 0.40f) return true;
+            }
+            recentlyPublished.Add(new PublishedLine {
+                OriginalKey = originalKey, SpeakerKey = speakerKey, At = now });
+            while (recentlyPublished.Count > 64) recentlyPublished.RemoveAt(0);
+            return false;
+        }
+
+        private static string StripSpeakerPrefix(string line)
+        {
+            if (String.IsNullOrEmpty(line)) return "";
+            string result = Regex.Replace(line, @"^\s*(?:\[[^\]]{1,20}\]\s*)?[^:：]{1,48}[:：]\s*", "");
+            return result.Trim();
+        }
+
+        private static string ExtractSpeakerPrefix(string line)
+        {
+            if (String.IsNullOrEmpty(line)) return "";
+            Match match = Regex.Match(line, @"^\s*((?:\[[^\]]{1,20}\]\s*)?[^:：]{1,48}[:：])\s*");
+            return match.Success ? match.Groups[1].Value : "";
+        }
+
+        // Append every published chat line to a plain-text log next to the dictionary.
+        // The in-memory history is capped and disappears on restart; the log is what
+        // makes "why did it translate that sentence that way" answerable later. IO
+        // failures never disturb live translation.
+        private void AppendChatLog(ChatTranslationRecord record)
+        {
+            if (record == null) return;
+            try
+            {
+                string directory = System.IO.Path.GetDirectoryName(dictionaryPath);
+                if (String.IsNullOrEmpty(directory)) return;
+                string path = System.IO.Path.Combine(directory, "聊天日志.log");
+                if (System.IO.File.Exists(path) && new System.IO.FileInfo(path).Length > 4 * 1024 * 1024)
+                {
+                    string previous = path + ".old";
+                    if (System.IO.File.Exists(previous)) System.IO.File.Delete(previous);
+                    System.IO.File.Move(path, previous);
+                }
+                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\t" +
+                    record.Style.Category + "\t" + record.OutputLabel + "\t" +
+                    (record.Original ?? "").Replace("\t", " ").Replace("\r", " ") + "\t" +
+                    (record.Translation ?? "").Replace("\t", " ").Replace("\r", " ") +
+                    Environment.NewLine;
+                System.IO.File.AppendAllText(path, line, System.Text.Encoding.UTF8);
+            }
+            catch (Exception) { }
+        }
+
         private void AppendVisibleTranslation(ChatTranslationRecord record)
+        {
+            AppendVisibleTranslation(record, true);
+        }
+        private void AppendVisibleTranslation(ChatTranslationRecord record, bool scrollToEnd)
         {
             ChatVisualStyle visualStyle = record.Style ?? ChatVisualStyle.Default;
             output.SelectionStart = output.TextLength;
@@ -3196,7 +4159,7 @@ namespace MapleOverlay
             output.SelectionColor = Color.FromArgb(62, 70, 82);
             output.SelectionFont = outputOriginalFont;
             output.AppendText("────────────────────────" + Environment.NewLine);
-            output.SelectionStart = output.TextLength; output.ScrollToCaret();
+            if (scrollToEnd) { output.SelectionStart = output.TextLength; output.ScrollToCaret(); }
         }
 
         private void RenderTranslationHistory()
@@ -3207,13 +4170,17 @@ namespace MapleOverlay
             output.ReadOnly = wasReadOnly;
             List<ChatTranslationRecord> visible =
                 translationHistory.Select(categoryFilter.SelectedCategory);
+            output.SuspendLayout();
             foreach (ChatTranslationRecord record in visible)
-                AppendVisibleTranslation(record);
+                AppendVisibleTranslation(record, false);
+            output.ResumeLayout();
             if (visible.Count == 0)
             {
                 output.SelectionColor = Color.FromArgb(132, 142, 154);
                 output.AppendText("这个分类暂时没有聊天。\r\n");
             }
+            output.SelectionStart = output.TextLength;
+            output.ScrollToCaret();
             status.Text = categoryFilter.SelectedCategory.HasValue
                 ? "正在显示“" + AiTranslationWindowForm.CategoryName(
                     categoryFilter.SelectedCategory.Value) + "”聊天"

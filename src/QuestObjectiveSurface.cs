@@ -12,6 +12,7 @@ namespace MapleOverlay
         internal static Match Counter(string text)
         {return Regex.Match(text??"",@"(?<count>[0-9IlOo]+(?:\s*/\s*|\s+)[0-9IlOo]+)\s*$");}
 
+
         internal static List<RectangleF> Find(int[] pixels,int width,int height,RectangleF owner,float scale)
         {
             List<RectangleF> result=new List<RectangleF>();
@@ -64,6 +65,45 @@ namespace MapleOverlay
                     else objectiveExact.Add(key,entry);
                 }
         }
+
+        // A task body is unique evidence: once it matched a quest, the required items and
+        // monsters it names are known. This scans the body for the stored objective names
+        // (longest match first) and returns them in reading order, ready to fill the grey
+        // requirement rows top-down.
+        internal List<MatchResult> FindObjectiveMatchesInText(string text)
+        {
+            List<MatchResult> matches=new List<MatchResult>();
+            if(String.IsNullOrEmpty(text)||objectiveNames.Count==0)return matches;
+            string lowered=text.ToLowerInvariant();
+            foreach(TranslationEntry entry in objectiveNames) {
+                if(entry==null||String.IsNullOrEmpty(entry.English)||String.IsNullOrEmpty(entry.Chinese))continue;
+                string needle=entry.English.ToLowerInvariant();
+                if(needle.Length<3)continue;
+                int index=lowered.IndexOf(needle,StringComparison.Ordinal);
+                if(index<0)continue;
+                // A short name followed by an apostrophe is the possessive part of a longer
+                // item (Lupin inside Lupin's Banana). Keep the longer entry and drop the
+                // prefix so the rows stay [Lupins, Lupin's Banana] in reading order.
+                int after=index+needle.Length;
+                if(after<lowered.Length&&lowered[after]=='\'')continue;
+                matches.Add(new MatchResult{Entry=entry,Start=index,Length=needle.Length});
+            }
+            matches.Sort(delegate(MatchResult left,MatchResult right){
+                int byStart=left.Start.CompareTo(right.Start);
+                return byStart!=0?byStart:right.Length.CompareTo(left.Length);});
+            // Drop overlaps: "Lupin" inside "Lupin's Banana" is the same requirement as the
+            // longer name, so the longer one wins and the shorter is discarded.
+            List<MatchResult> distinct=new List<MatchResult>();
+            foreach(MatchResult candidate in matches) {
+                bool overlap=false;
+                foreach(MatchResult kept in distinct)
+                    if(candidate.Start<kept.Start+kept.Length&&kept.Start<candidate.Start+candidate.Length)
+                    {overlap=true;break;}
+                if(!overlap)distinct.Add(candidate);
+            }
+            return distinct;
+        }
+
         internal TranslationEntry ResolveObjectiveName(string text)
         {
             string key=CompactName(text);TranslationEntry best=null;float bestScore=0,second=0;
