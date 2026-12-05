@@ -1,6 +1,6 @@
 {
-    "tag":  "v5.0.0",
-    "zipUrl":  "https://github.com/Herzzzz/FengYuMu/releases/download/v5.0.0/FengYuMu_v5.0.zip",
-    "sha256Url":  "https://github.com/Herzzzz/FengYuMu/releases/download/v5.0.0/FengYuMu_v5.0.zip.sha256",
-    "sha256":  "0F1E556FCCA4791521B35797A8D3A726508D59D63F42599A21B577185A0443AC"
+  "tag": "v5.0.0.27",
+  "zipUrl": "https://github.com/Herzzzz/FengYuMu/releases/download/v5.0.0.27/FengYuMu_v5.0.0.27.zip",
+  "sha256Url": "https://github.com/Herzzzz/FengYuMu/releases/download/v5.0.0.27/FengYuMu_v5.0.0.27.zip.sha256",
+  "sha256": "B0A007A85955000A6F0F72318D888452198D043363377887891716516CFFD5E6"
 }
