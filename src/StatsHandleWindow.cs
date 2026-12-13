@@ -6,7 +6,7 @@ namespace MapleOverlay
 {
     // Small grab handle pinned to the statistics card's top-left corner. The card itself is
     // click-through (WS_EX_TRANSPARENT), so this handle is the only part of the widget the
-    // mouse can interact with: drag it to move the card, right-click it for size/opacity.
+    // mouse can interact with: drag it to move the card or right-click for session controls.
     internal sealed class StatsHandleWindow : Form
     {
         private const int WS_EX_TOOLWINDOW = 0x80;
@@ -16,8 +16,6 @@ namespace MapleOverlay
         private Point cardStart;
         private StatsSettingsPanel settings;
         internal StatisticsWindow Card;
-        internal Action RefreshExperience;
-        internal Action RefreshMoney;
 
         internal StatsHandleWindow()
         {
@@ -51,10 +49,6 @@ namespace MapleOverlay
                 cardStart = Card.Location;
                 Card.Card.CanAutoLayout = false;
             }
-            else if (e.Button == MouseButtons.Right)
-            {
-                ShowContextMenu();
-            }
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -73,14 +67,28 @@ namespace MapleOverlay
             base.OnMouseUp(e);
         }
 
-        private void ShowContextMenu()
+        internal void BindMenu(OverlayForm overlay)
         {
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.Add("刷新经验", null, delegate { if (RefreshExperience != null) RefreshExperience(); });
-            menu.Items.Add("刷新金币", null, delegate { if (RefreshMoney != null) RefreshMoney(); });
+            ToolStripItem start = menu.Items.Add("开始记录", null, delegate { overlay.StartStatisticsSession(); });
+            ToolStripItem pause = menu.Items.Add("暂停", null, delegate { overlay.SetStatisticsControl(true); });
+            ToolStripItem stop = menu.Items.Add("结束", null, delegate { overlay.StopStatisticsSession(); });
+            menu.Items.Add(new ToolStripSeparator());
+            ToolStripItem experience = menu.Items.Add("刷新经验", null, delegate { overlay.RefreshStatisticsNow(); });
+            ToolStripItem money = menu.Items.Add("刷新金币", null, delegate { overlay.RefreshStatisticsNow(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("大小 / 透明度…", null, delegate { ShowSettings(); });
-            menu.Show(this, new Point(0, Height));
+            menu.Items.Add("关闭悬浮框", null, delegate { overlay.SetStatisticsWindowVisible(false); });
+            menu.Opening += delegate
+            {
+                HudStatistics stats = overlay.SessionStats;
+                start.Enabled = !stats.Enabled;
+                pause.Enabled = stop.Enabled = stats.Enabled;
+                pause.Text = stats.Paused ? "继续记录" : "暂停";
+                experience.Enabled = money.Enabled = stats.Running;
+            };
+            ContextMenuStrip = menu;
+            Disposed += delegate { menu.Dispose(); };
         }
         private void ShowSettings()
         {

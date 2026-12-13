@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -1274,6 +1274,18 @@ namespace MapleOverlay
         private readonly Button statsStop = new BlueGlassButton();
         private readonly Button statsRefresh = new BlueGlassButton();
         private readonly Panel statsFooter = new Panel();
+        private readonly CheckBox homeStatsWindow = new CheckBox();
+        private readonly CheckBox pageStatsWindow = new CheckBox();
+        private readonly Label homeStatsState = new Label();
+        private void BindStatsWindowSwitch(CheckBox control)
+        {
+            control.Text = "显示统计悬浮框";
+            control.AutoSize = true;
+            control.Checked = overlay == null || overlay.StatisticsWindowVisible;
+            control.Click += delegate {
+                if (overlay != null) overlay.SetStatisticsWindowVisible(control.Checked);
+            };
+        }
         private readonly StatisticsCard pageStats = new StatisticsCard();
         private int statsContentHeight;
         private void ArrangeStatsFooter()
@@ -1292,7 +1304,10 @@ namespace MapleOverlay
         }
         internal void UpdateStatistics()
         {
-            if(overlay==null || !aiPage.Visible)return;
+            if(overlay==null)return;
+            homeStatsWindow.Checked = pageStatsWindow.Checked = overlay.StatisticsWindowVisible;
+            homeStatsState.Text = "刷怪统计："+overlay.StatisticsStateText();
+            if(!aiPage.Visible)return;
             if(statsContentHeight!=StatisticsCard.ContentHeight(overlay.SessionStats))ArrangeStatsFooter();
             pageStats.UpdateData(overlay.SessionStats,overlay.WalletStatus());
             RefreshStatsControls();
@@ -1334,7 +1349,7 @@ namespace MapleOverlay
             overlay = owner;
             AutoScaleDimensions = new SizeF(96.0f, 96.0f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "枫语幕 v5.0.0.27";
+            Text = "枫语幕 v5.0.0.28";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
@@ -1425,11 +1440,13 @@ namespace MapleOverlay
             Button statsResume=MakeButton("继续",Point.Empty,new Size(70,34),false);
             Button statsStop=MakeButton("结束",Point.Empty,new Size(70,34),false);
             Button statsRefresh=MakeButton("刷新数据",Point.Empty,new Size(92,34),false);
-            Label statsState=new Label {
-                Text="刷怪统计：未开始", AutoSize=true,
-                Font=new Font("Microsoft YaHei UI",9f,FontStyle.Bold),
-                BackColor=Color.Transparent, ForeColor=Color.FromArgb(58,74,102)
-            };
+            Label statsState=homeStatsState;
+            statsState.Text="刷怪统计：未开始";
+            statsState.AutoSize=true;
+            statsState.Font=new Font("Microsoft YaHei UI",9f,FontStyle.Bold);
+            statsState.BackColor=Color.Transparent;
+            statsState.ForeColor=Color.FromArgb(58,74,102);
+            BindStatsWindowSwitch(homeStatsWindow);
             EventHandler statsSync=delegate {
                 if(overlay==null)return;
                 statsState.Text="刷怪统计："+overlay.StatisticsStateText();
@@ -1457,6 +1474,7 @@ namespace MapleOverlay
                 statsStop.Location=new Point(statsLeft+256,statsTop);
                 statsRefresh.Location=new Point(statsLeft+334,statsTop);
                 statsState.Location=new Point(statsLeft,statsTop-24);
+                homeStatsWindow.Location=new Point(Math.Min(statsRefresh.Right,startPage.ClientSize.Width-8)-homeStatsWindow.PreferredSize.Width,statsTop-26);
                 statsSync(null,EventArgs.Empty);
             };
             startPage.Resize += centerStart;
@@ -1465,6 +1483,7 @@ namespace MapleOverlay
             startPage.Controls.Add(update);
             startPage.Controls.Add(start);
             startPage.Controls.Add(statsState);
+            startPage.Controls.Add(homeStatsWindow);
             startPage.Controls.Add(statsStart);
             startPage.Controls.Add(statsPause);
             startPage.Controls.Add(statsResume);
@@ -1672,6 +1691,9 @@ namespace MapleOverlay
                 if(overlay!=null){overlay.SessionStats.SetSupplyTracking(supplySwitch.Checked);UpdateStatistics();}
             };
             statsFooter.Controls.Add(supplySwitch);
+            BindStatsWindowSwitch(pageStatsWindow);
+            pageStatsWindow.Location=new Point(192,41);
+            statsFooter.Controls.Add(pageStatsWindow);
             statsFooter.Size=new Size(430,68);
             statsFooter.BackColor=Color.FromArgb(244,248,255);
             statsFooter.Controls.Add(statsSwitch);statsFooter.Controls.Add(pauseStats);

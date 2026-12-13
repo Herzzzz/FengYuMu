@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -23,9 +23,9 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("枫语幕")]
 [assembly: AssemblyProduct("枫语幕")]
-[assembly: AssemblyInformationalVersion("5.0.0.27")]
-[assembly: AssemblyVersion("5.0.0.27")]
-[assembly: AssemblyFileVersion("5.0.0.27")]
+[assembly: AssemblyInformationalVersion("5.0.0.28")]
+[assembly: AssemblyVersion("5.0.0.28")]
+[assembly: AssemblyFileVersion("5.0.0.28")]
 
 namespace MapleOverlay
 {
@@ -3762,6 +3762,12 @@ namespace MapleOverlay
         private ToolStripMenuItem recordStatusMenu;
         private bool gameStatusBusy;
         internal readonly HudStatistics SessionStats=new HudStatistics();
+        internal bool StatisticsWindowVisible { get { return !statisticsHidden; } }
+        internal void SetStatisticsWindowVisible(bool visible)
+        {
+            statisticsHidden = !visible;
+            UpdateGameStatusLabel();
+        }
         internal void SetStatisticsControl(bool pause)
         {
             if(pause){if(SessionStats.Paused)ResumeStatisticsSession();else PauseStatisticsSession();return;}
@@ -4777,7 +4783,7 @@ namespace MapleOverlay
         private void BuildTray()
         {
             tray.Icon = Program.AppIcon;
-            tray.Text = "枫语幕 v5.0.0.27";
+            tray.Text = "枫语幕 v5.0.0.28";
             tray.Visible = true;
             ContextMenuStrip menu = new ContextMenuStrip();
             ToolStripMenuItem main = new ToolStripMenuItem("打开主界面");
@@ -4823,6 +4829,10 @@ namespace MapleOverlay
                 RefreshStatisticsNow();
             });
             menu.Items.Add(statsMenu);
+            ToolStripMenuItem showStatsWindow = new ToolStripMenuItem("显示统计悬浮框");
+            menu.Opening += delegate { showStatsWindow.Checked = StatisticsWindowVisible; };
+            showStatsWindow.Click += delegate { SetStatisticsWindowVisible(!StatisticsWindowVisible); };
+            menu.Items.Add(showStatsWindow);
             recordStatusMenu=new ToolStripMenuItem("记录游戏状态到本机") { CheckOnClick=true };
             recordStatusMenu.CheckedChanged+=delegate
             {
@@ -4872,8 +4882,8 @@ namespace MapleOverlay
                 tray.Visible = false;
                 tray.Icon = Program.AppIcon;
                 tray.Text = GraphicsWindowCapture.LastFrameWidth > 0
-                    ? "枫语幕 v5.0.0.27 · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
-                    : "枫语幕 v5.0.0.27（内存待机）";
+                    ? "枫语幕 v5.0.0.28 · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
+                    : "枫语幕 v5.0.0.28（内存待机）";
                 tray.Visible = true;
                 Program.LogRuntimeEvent("tray-register-request", "localVisible=" + tray.Visible + " shellPresence=unverified");
             }
@@ -5123,7 +5133,7 @@ namespace MapleOverlay
             ShowCurrentTranslations();
             if (continuousTranslationEnabled)
                 continuousTranslationSuppressedUntilUtc = DateTime.UtcNow.AddSeconds(3);
-            tray.Text = "枫语幕 v5.0.0.27";
+            tray.Text = "枫语幕 v5.0.0.28";
         }
 
         private Task ShowTranslationAsync()
@@ -11777,12 +11787,16 @@ private Rectangle FindCursorPanelCrop(
             if(mainPanel!=null && !mainPanel.IsDisposed)mainPanel.UpdateStatistics();
             if(statisticsHidden || mapleWindows.State!=MapleWindowState.Locked || mapleWindows.Locked==null || !mapleWindows.Locked.CaptureAllowed)
             {
+                if(gameStatsHandle!=null)gameStatsHandle.Hide();
                 if(gameStatsWindow!=null)gameStatsWindow.Hide();
                 return;
             }
             if(gameStatsWindow==null){gameStatsWindow=new StatisticsWindow();}
-            if(gameStatsHandle==null){gameStatsHandle=new StatsHandleWindow();gameStatsHandle.Card=gameStatsWindow;
-                gameStatsHandle.RefreshExperience=RefreshStatisticsNow;gameStatsHandle.RefreshMoney=RefreshStatisticsNow;}
+            if(gameStatsHandle==null)
+            {
+                gameStatsHandle=new StatsHandleWindow { Card=gameStatsWindow };
+                gameStatsHandle.BindMenu(this);
+            }
             Rectangle target=RectangleToClient(gameBounds);
             if(target.Width<64 || target.Height<64)return;
             // 0.75 of the previous size, per the release request.
