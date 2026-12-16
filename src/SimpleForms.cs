@@ -539,6 +539,9 @@ namespace MapleOverlay
         private DateTime lastFullRenderUtc = DateTime.MinValue;
         private bool hiddenByUser;
         private bool outboundBusy;
+        private readonly ComboBox outboundLanguage = new ComboBox();
+        internal Action<int> OutboundDirectionChanged;
+        internal void SetOutboundDirection(int direction) { outboundLanguage.SelectedIndex = Math.Max(1, direction) - 1; }
 
         internal AiTranslationWindowForm(OverlayForm owner) : this(owner, null) { }
 
@@ -643,11 +646,12 @@ namespace MapleOverlay
                 outbound.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64));
                 outbound.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                 outbound.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104));
-                Label inputLabel = new Label {
-                    Text = "中文：", Dock = DockStyle.Fill,
-                    TextAlign = ContentAlignment.MiddleLeft,
-                    ForeColor = Color.FromArgb(205, 216, 226)
-                };
+                outboundLanguage.Dock = DockStyle.Fill;
+                outboundLanguage.DropDownStyle = ComboBoxStyle.DropDownList;
+                outboundLanguage.AccessibleName = "发送语言";
+                outboundLanguage.Items.AddRange(new object[] { "英语", "西语", "韩语" });
+                outboundLanguage.SelectedIndex = 0;
+                outboundLanguage.SelectionChangeCommitted += delegate { if (OutboundDirectionChanged != null) OutboundDirectionChanged(outboundLanguage.SelectedIndex + 1); };
                 outboundInput.Dock = DockStyle.Fill;
                 outboundInput.Font = new Font("Microsoft YaHei UI", 9.5f);
                 outboundInput.BackColor = Color.FromArgb(248, 250, 252);
@@ -659,7 +663,7 @@ namespace MapleOverlay
                 outboundTranslate.Text = "翻译并复制";
                 outboundTranslate.Dock = DockStyle.Fill;
                 outboundTranslate.Click += async delegate { await SubmitOutboundAsync(); };
-                outbound.Controls.Add(inputLabel, 0, 0);
+                outbound.Controls.Add(outboundLanguage, 0, 0);
                 outbound.Controls.Add(outboundInput, 1, 0);
                 outbound.Controls.Add(outboundTranslate, 2, 0);
                 bodyLayout.Controls.Add(outbound, 0, 2);
@@ -832,13 +836,14 @@ namespace MapleOverlay
             }
             outboundBusy = true;
             outboundTranslate.Enabled = false;
-            status.Text = "正在翻译成英文…";
+            string language = outboundLanguage.Text;
+            status.Text = "正在翻译成" + language + "…";
             try
             {
                 string translated = await translateOutbound(source);
                 if (!String.IsNullOrWhiteSpace(translated))
                 {
-                    AppendTranslation("English  " + translated.Trim(), ChatVisualStyle.Manual);
+                    AppendTranslation(language + "  " + translated.Trim(), ChatVisualStyle.Manual);
                     status.Text = "已翻译并复制，可直接回游戏粘贴";
                     outboundInput.SelectAll();
                 }
@@ -1349,7 +1354,7 @@ namespace MapleOverlay
             overlay = owner;
             AutoScaleDimensions = new SizeF(96.0f, 96.0f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "枫语幕 v5.0.0.28";
+            Text = "枫语幕 v5.1";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
@@ -1602,7 +1607,7 @@ namespace MapleOverlay
             Button shortcut = CreateCardButton("快捷键\r\n键盘与手柄", new Point(220, 286));
             shortcut.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             shortcut.Click += delegate { overlay.ShowHotkeyEditor(); };
-            Button ai = MakeButton("AI 实时翻译\r\n聊天分类、译文记录与中译英  →",
+            Button ai = MakeButton("AI 实时翻译\r\n聊天分类、译文记录与多语翻译  →",
                 new Point(16, 380), new Size(398, 112), true);
             ai.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             ai.TextAlign = ContentAlignment.MiddleLeft;

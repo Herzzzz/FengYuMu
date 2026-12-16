@@ -59,7 +59,7 @@ namespace MapleOverlay
                 throw new IOException("装备识别页加载失败");
         }
         private sealed class Reply { public int id {get;set;} }
-        internal async Task<OcrResult> ReadAsync(IntPtr owner, Bitmap image, CancellationToken token)
+        internal async Task<OcrResult> ReadAsync(IntPtr owner, Bitmap image, CancellationToken token, string language = "eng")
         {
             if (disposed || DateTime.UtcNow < retryAfter) return null;
             try {
@@ -79,7 +79,7 @@ namespace MapleOverlay
                 using (var bytes = new MemoryStream()) {
                     image.Save(bytes, ImageFormat.Png);
                     controller.CoreWebView2.PostWebMessageAsJson("{\"id\":" + (++ticket) +
-                        ",\"image\":\"data:image/png;base64," + Convert.ToBase64String(bytes.ToArray()) + "\"}");
+                        ",\"lang\":\"" + language + "\",\"image\":\"data:image/png;base64," + Convert.ToBase64String(bytes.ToArray()) + "\"}");
                 }
                 if (await Task.WhenAny(current.Task, Task.Delay(10000, token)) != current.Task) {
                     token.ThrowIfCancellationRequested();

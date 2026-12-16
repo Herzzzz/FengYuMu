@@ -7,8 +7,14 @@ if (-not (Get-Command Load-TestAssembly -ErrorAction SilentlyContinue)) { . (Joi
 $assembly = Load-TestAssembly $exe
 $chatType = $assembly.GetType('MapleOverlay.OfflineChatForm', $true)
 $flags = [Reflection.BindingFlags]'Static,NonPublic,Public'
-$parse = $chatType.GetMethod('ParseChatLines', $flags)
+$parse = $chatType.GetMethod('ParseChatLines', $flags, $null, [Type[]]@([string]), $null)
 
+$items=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+$items.Add('power elixir','超级药水'); $items.Add('pure water','矿泉水')
+$tokens=[Collections.Generic.Dictionary[string,string]]::new()
+$text=$chatType.GetMethod('ProtectPlainItemNames',$flags).Invoke($null,@('WTS 5 Pure Water and 2 Power Elixir, 5k each',$items,$tokens))
+if($text -ne 'WTS 5 __FYM_TERM_0__ and 2 __FYM_TERM_1__, 5k each' -or $tokens['__FYM_TERM_1__'] -ne '超级药水'){throw 'Plain item locking or price preservation failed'}
+if($chatType.GetMethod('NormalizeCommonChatOcr',$flags).Invoke($null,@('she rolls the dice')) -ne 'she rolls the dice'){throw 'Ordinary speech changed into item terminology'}
 function Invoke-Parse([string]$text) {
     $invokeArgs = [object[]]::new(1)
     $invokeArgs[0] = $text

@@ -23,9 +23,9 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("枫语幕")]
 [assembly: AssemblyProduct("枫语幕")]
-[assembly: AssemblyInformationalVersion("5.0.0.28")]
-[assembly: AssemblyVersion("5.0.0.28")]
-[assembly: AssemblyFileVersion("5.0.0.28")]
+[assembly: AssemblyInformationalVersion("5.1")]
+[assembly: AssemblyVersion("5.1.0.0")]
+[assembly: AssemblyFileVersion("5.1.0.0")]
 
 namespace MapleOverlay
 {
@@ -2853,7 +2853,13 @@ namespace MapleOverlay
             {
                 if (String.IsNullOrWhiteSpace(line.Text)) continue;
                 if (result.Length > 0) result.AppendLine();
-                result.Append(line.Text.Trim());
+                string text = line.Text.Trim();
+                if (line.Style != null && (line.Style.Kind == ChatVisualKind.Megaphone || line.Style.Kind == ChatVisualKind.SuperMegaphone))
+                {
+                    // A colored broadcast has a speaker even when OCR drops its badge.
+                    text = Regex.Replace(text, @"^([A-Za-z][A-Za-z0-9_]{2,23})\s+(?:\.\s+|(?=(?i:[BST]>|where (?:do|can|is)|how (?:do|can)|anyone know)\b))", "$1: ");
+                }
+                result.Append(text);
             }
             return result.ToString();
         }
@@ -3727,6 +3733,21 @@ namespace MapleOverlay
         private bool visibleTranslation;
         private bool shuttingDown;
         private OcrEngine ocr;
+        internal int ChatOcrLanguage;
+        private EquipmentWebReader chatWeb;
+        private async Task<OcrResult> ReadChatFrameAsync(Bitmap bitmap, int language, CancellationToken token)
+        {
+            if (language == 0) return await RecognizeAsync(bitmap, token);
+            if (chatWeb == null) chatWeb = new EquipmentWebReader();
+            var result = await chatWeb.ReadAsync(Handle, bitmap, token, language == 1 ? "kor" : "spa");
+            if (result == null || result.Lines.Count == 0)
+            {
+                var native = OcrEngine.TryCreateFromLanguage(new Language(language == 1 ? "ko-KR" : "es-ES"));
+                if (native != null) return await RecognizeWindowsAsync(bitmap, native);
+                if (result == null) throw new InvalidOperationException("多语聊天识别暂不可用，请检查 WebView2 运行时或安装对应的 Windows OCR 语言包。");
+            }
+            return result;
+        }
         private readonly StrongOcrClient strongOcr;
         private string lastFastChatIdentity = "";
         private ChatCaptureFrame lastReviewedChatFrame;
@@ -4783,7 +4804,7 @@ namespace MapleOverlay
         private void BuildTray()
         {
             tray.Icon = Program.AppIcon;
-            tray.Text = "枫语幕 v5.0.0.28";
+            tray.Text = "枫语幕 v5.1";
             tray.Visible = true;
             ContextMenuStrip menu = new ContextMenuStrip();
             ToolStripMenuItem main = new ToolStripMenuItem("打开主界面");
@@ -4882,8 +4903,8 @@ namespace MapleOverlay
                 tray.Visible = false;
                 tray.Icon = Program.AppIcon;
                 tray.Text = GraphicsWindowCapture.LastFrameWidth > 0
-                    ? "枫语幕 v5.0.0.28 · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
-                    : "枫语幕 v5.0.0.28（内存待机）";
+                    ? "枫语幕 v5.1 · " + GraphicsWindowCapture.LastFrameWidth + "×" + GraphicsWindowCapture.LastFrameHeight
+                    : "枫语幕 v5.1（内存待机）";
                 tray.Visible = true;
                 Program.LogRuntimeEvent("tray-register-request", "localVisible=" + tray.Visible + " shellPresence=unverified");
             }
@@ -5133,7 +5154,7 @@ namespace MapleOverlay
             ShowCurrentTranslations();
             if (continuousTranslationEnabled)
                 continuousTranslationSuppressedUntilUtc = DateTime.UtcNow.AddSeconds(3);
-            tray.Text = "枫语幕 v5.0.0.28";
+            tray.Text = "枫语幕 v5.1";
         }
 
         private Task ShowTranslationAsync()
@@ -5267,10 +5288,11 @@ namespace MapleOverlay
             CancellationToken cancellationToken = default(CancellationToken))
         {
             ChatCaptureFrame frame = new ChatCaptureFrame();
+            int language = ChatOcrLanguage;
             float scale;
             using (Bitmap prepared = PrepareForOcr(bitmap, out scale, false, 1800.0f))
             {
-                OcrResult result = await RecognizeAsync(prepared);
+                OcrResult result = await ReadChatFrameAsync(prepared, language, cancellationToken);
                 // Retry in high contrast only when the normal pass found almost nothing:
                 // coloured speaker banners are the usual cause, and a second OCR pass on
                 // every frame would double the chat latency.
@@ -5279,8 +5301,8 @@ namespace MapleOverlay
                     float contrastScale;
                     using (Bitmap contrast = PrepareChatHighContrast(bitmap, out contrastScale, 1800.0f))
                     {
-                        OcrResult second = await RecognizeAsync(contrast);
-                        if (second.Lines != null && second.Lines.Count > 0)
+                        OcrResult second = await ReadChatFrameAsync(contrast, language, cancellationToken);
+                        if (second.Lines != null && second.Lines.Count > (language == 0 ? 0 : result.Lines.Count))
                         {
                             // Both helpers use the same long-edge scale formula, so the
                             // mapping back to source pixels is unchanged.
@@ -5317,7 +5339,8 @@ namespace MapleOverlay
                 mapleWindows.Refresh();
                 if (geometryVersion != mapleWindows.GeometryVersion) return new ChatCaptureFrame();
             }
-            if (Program.DisableStrongChatOcr || !strongOcr.IsAvailable) return frame;
+            if (language != ChatOcrLanguage) return new ChatCaptureFrame();
+            if (language != 0 || Program.DisableStrongChatOcr || !strongOcr.IsAvailable) return frame;
             string fastIdentity = ChatFrameIdentity(frame);
             if (fastIdentity.Length > 0 && fastIdentity == lastFastChatIdentity &&
                 lastReviewedChatFrame != null)
@@ -6663,7 +6686,7 @@ private Rectangle FindCursorPanelCrop(
             return result;
         }
 
-        private async Task<OcrResult> RecognizeWindowsAsync(Bitmap bitmap)
+        private async Task<OcrResult> RecognizeWindowsAsync(Bitmap bitmap, OcrEngine languageEngine = null)
         {
             // Prepared OCR frames are already 32-bit BGRA. Copying those pixels directly
             // avoids PNG compression, byte-array duplication and a decoder pass on every
@@ -6682,9 +6705,9 @@ private Rectangle FindCursorPanelCrop(
                 }
                 if (directBitmap != null)
                     using (directBitmap)
-                        return OcrWindowsAdapter.FromWindows(await ToTask<Windows.Media.Ocr.OcrResult>(ocr.RecognizeAsync(directBitmap)));
+                        return OcrWindowsAdapter.FromWindows(await ToTask<Windows.Media.Ocr.OcrResult>((languageEngine ?? ocr).RecognizeAsync(directBitmap)));
             }
-            return await RecognizeWithEncodedBitmapAsync(bitmap);
+            return await RecognizeWithEncodedBitmapAsync(bitmap, languageEngine ?? ocr);
         }
 
         private static SoftwareBitmap CreateDirectSoftwareBitmap(Bitmap bitmap)
@@ -6719,7 +6742,7 @@ private Rectangle FindCursorPanelCrop(
             }
         }
 
-        private async Task<OcrResult> RecognizeWithEncodedBitmapAsync(Bitmap bitmap)
+        private async Task<OcrResult> RecognizeWithEncodedBitmapAsync(Bitmap bitmap, OcrEngine languageEngine)
         {
             using (MemoryStream png = new MemoryStream())
             {
@@ -6736,7 +6759,7 @@ private Rectangle FindCursorPanelCrop(
                     BitmapDecoder decoder = await ToTask<BitmapDecoder>(BitmapDecoder.CreateAsync(stream));
                     SoftwareBitmap software = await ToTask<SoftwareBitmap>(decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8,
                         BitmapAlphaMode.Premultiplied));
-                    using (software) { return OcrWindowsAdapter.FromWindows(await ToTask<Windows.Media.Ocr.OcrResult>(ocr.RecognizeAsync(software))); }
+                    using (software) { return OcrWindowsAdapter.FromWindows(await ToTask<Windows.Media.Ocr.OcrResult>(languageEngine.RecognizeAsync(software))); }
                 }
             }
         }
@@ -11702,6 +11725,7 @@ private Rectangle FindCursorPanelCrop(
                             exp.Level=await ReadBadgeCaptionAsync(owned,exp.LevelCaption);
                     }
                     if(!CurrentStatusFrame(frame) || revision!=SessionStats.Revision)return;
+                    lastStatusFailure="";
                     footerFound=wallet.Found;
                     SessionStats.Observe(captured,exp,wallet.Balance);
                     SessionStats.ObserveSupplies(captured,supplies);
@@ -11776,6 +11800,7 @@ private Rectangle FindCursorPanelCrop(
         }
         internal string WalletStatus()
         {
+            if(SessionStats.Running && lastStatusFailure.Length != 0)return "采样中断 · 正在重试";
             if(!SessionStats.Balance.HasValue)return footerFound?"已找到背包 · 等待读数":"首次开背包读取";
             return "余额更新  "+SessionStats.BalanceAt.ToLocalTime().ToString("HH:mm:ss");
         }
@@ -11838,14 +11863,17 @@ private Rectangle FindCursorPanelCrop(
             // is unlocked, so a closed game costs one disabled timer per second at most.
             if (mapleWindows.State == MapleWindowState.Locked)
             {
+                SessionStats.TickClock();
                 if (!gameStatusTimer.Enabled) gameStatusTimer.Start();
-                if(!SessionStats.Running && !statisticsHidden && (gameStatsWindow==null || !gameStatsWindow.Visible))UpdateGameStatusLabel();
+                UpdateGameStatusLabel();
             }
             else if (gameStatusTimer.Enabled)
             {
                 gameStatusTimer.Stop();
                 HideGameStatus();
             }
+            if (mapleWindows.State != MapleWindowState.Locked && mainPanel != null && !mainPanel.IsDisposed)
+                mainPanel.UpdateStatistics();
             string notice = mapleWindows.Diagnostic;
             if (notice == lastLockNotice) return;
             lastLockNotice = notice;

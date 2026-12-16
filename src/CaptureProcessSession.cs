@@ -36,6 +36,7 @@ namespace MapleOverlay
                 CancellationToken token = linked.Token;
                 await gate.WaitAsync(token).ConfigureAwait(false);
                 Process active = null;
+                bool waitingToRetry = false;
                 try
                 {
                     token.ThrowIfCancellationRequested();
@@ -46,7 +47,8 @@ namespace MapleOverlay
                     }
                     if (active == null || active.HasExited)
                     {
-                        if (DateTime.UtcNow < retryAfter) throw new IOException("截图进程暂不可用，请稍后重试");
+                        waitingToRetry = DateTime.UtcNow < retryAfter;
+                        if (waitingToRetry) throw new IOException("截图进程暂不可用，请稍后重试");
                         AbortWorker(active);
                         active = new Process { StartInfo = start };
                         if (!active.Start()) throw new IOException("截图进程无法启动");
@@ -67,7 +69,7 @@ namespace MapleOverlay
                 catch
                 {
                     AbortWorker(active);
-                    if (!token.IsCancellationRequested) retryAfter = DateTime.UtcNow.AddSeconds(2);
+                    if (!waitingToRetry && !token.IsCancellationRequested) retryAfter = DateTime.UtcNow.AddSeconds(2);
                     throw;
                 }
                 finally { gate.Release(); }

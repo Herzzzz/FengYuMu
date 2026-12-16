@@ -1,15 +1,15 @@
 # 枫语幕 FengYuMu
 
-Windows v5.0.0.28 正式版。《冒险岛》截图识别、词库匹配及中文原位覆盖工具。
+Windows v5.1 正式版。《冒险岛》截图识别、词库匹配及中文原位覆盖工具。
 
 - [GitHub 下载](https://github.com/Herzzzz/FengYuMu/releases/latest)
 - [Gitee 国内镜像](https://gitee.com/Herzzzz/maple-whisper-veil)
 - [完整使用说明](使用说明.txt)
-- [v5.0.0.28 更新说明](release-notes-v5.0.0.28.md)
+- [v5.1 更新说明](release-notes-v5.1.md)
 
 ## 安装与使用
 
-下载 `FengYuMu_v5.0.0.28.zip`，完整解压到新目录，保留 EXE、随包词库与任务资料，双击 `枫语幕.exe`。默认使用 Windows 自带 OCR，无需下载识别模型。需要 Windows 10 1903+ / Windows 11、.NET Framework 4.8 和英语 OCR 语言支持。
+下载 `FengYuMu_v5.1.zip`，完整解压到新目录，保留 EXE、随包词库与任务资料，双击 `枫语幕.exe`。默认使用 Windows 自带 OCR，无需下载识别模型。需要 Windows 10 1903+ / Windows 11、.NET Framework 4.8 和英语 OCR 语言支持。
 
 启动时将词库载入内存并建立索引。进入游戏后按 F8 识别并显示，再按清除；下一次开启重新捕获。识别结果统一匹配、擦除原字并显示中文。任务、装备和技能共用通用规则；没有指定任务、道具、职业或技能的运行时修补分支。AI 实时聊天需要自行配置服务商。
 

@@ -1,7 +1,7 @@
 ﻿/* The game client is captured by the desktop app. Only one tooltip is sent here. */
-let recognizer;
-async function openRecognizer() {
-    const worker = await Tesseract.createWorker('eng', 1, {
+let recognizer, currentLanguage;
+async function openRecognizer(language) {
+    const worker = await Tesseract.createWorker(language, 1, {
         workerPath: location.origin + '/worker.min.js',
         corePath: location.origin + '/tesseract-core-simd-lstm.wasm.js',
         langPath: location.origin, workerBlobURL: false, cacheMethod: 'none'
@@ -13,9 +13,14 @@ function bounds(box) {
     return { x: box.x0, y: box.y0, width: box.x1 - box.x0, height: box.y1 - box.y0 };
 }
 chrome.webview.addEventListener('message', async event => {
-    const { id, image } = event.data;
+    const { id, image, lang } = event.data;
     try {
-        recognizer ||= openRecognizer();
+        const language = lang === 'kor' || lang === 'spa' ? lang + '+eng' : 'eng';
+        if (!recognizer || language !== currentLanguage) {
+            if (recognizer) await (await recognizer).terminate();
+            currentLanguage = language;
+            recognizer = openRecognizer(language);
+        }
         const worker = await recognizer;
         const result = await worker.recognize(image, {}, { blocks: true });
         const lines = [];

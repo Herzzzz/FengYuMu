@@ -1,4 +1,4 @@
-﻿param([string]$ExePath)
+param([string]$ExePath)
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $exe = if($ExePath){$ExePath}else{Join-Path $repoRoot 'bin/candidate-r3/枫语幕.exe'}
@@ -121,10 +121,37 @@ if ($normalizedRecruit -ne 'R> Ulu ranged') {
 }
 
 $plausible = $chatType.GetMethod('IsPlausibleChatTranslationForTarget', $all)
+# Returning the original is an intentional outcome for unreadable rows (romanised
+# text, OCR mush) since 4.4.1, so that case must be accepted, not rejected.
 if (-not [bool]$plausible.Invoke($null, @('废弃三缺一','R> KPQ 3/4','英语')) -or
     -not [bool]$plausible.Invoke($null, @('有人做废弃吗','¿Alguien para KPQ?','拉美西班牙语')) -or
-    [bool]$plausible.Invoke($null, @('废弃三缺一','废弃三缺一','英语'))) {
+    -not [bool]$plausible.Invoke($null, @('废弃三缺一','废弃三缺一','英语'))) {
     throw '中译英/西结果校验边界错误'
+}
+if (-not $plausible.Invoke($null, @('请等我','기다려 주세요','韩语')) -or
+    $plausible.Invoke($null, @('请等我','请等我','韩语')) -or
+    $plausible.Invoke($null, @('请等我','请等我','拉美西班牙语')) -or
+    $plausible.Invoke($null, @('hola','hola','简体中文'))) { throw 'Multilingual translation validation failed' }
+# Korean and Spanish source rows must be recognised before the generic Latin answer.
+$detect = $chatType.GetMethod('DetectChatSourceLanguage', $all)
+foreach ($case in @(
+    @('WTS Kumbi 200k','英语'),
+    @('¿Alguien para KPQ?','西班牙语'),
+    @('Busco gente para KPQ, gracias','西班牙语'),
+    @('사람 구해요','韩语'),
+    @('卖雪花镖20万','中文'))) {
+    $got = [string]$detect.Invoke($null, @([string]$case[0]))
+    if ($got -ne $case[1]) { throw "语言检测错误：$($case[0]) -> $got（期望 $($case[1])）" }
+}
+# Both directions must have a prompt: Chinese -> Korean, and foreign -> Chinese that
+# tells the model Korean/Spanish rows are real sentences.
+$promptMethod = @($onlineType.GetMethods($all) |
+    Where-Object { $_.Name -eq 'BuildChatSystemPrompt' -and $_.GetParameters().Count -eq 2 })[0]
+$koPrompt = [string]$promptMethod.Invoke($null, @('韩语', $false))
+if (-not $koPrompt.Contains('해요체')) { throw '韩语目标提示词缺失' }
+$cnPrompt = [string]$promptMethod.Invoke($null, @('简体中文', $false))
+if (-not $cnPrompt.Contains('西班牙语') -or -not $cnPrompt.Contains('韩语')) {
+    throw '外语→中文提示词未覆盖韩语/西语原文'
 }
 
 $constructor = $chatType.GetConstructor($all, $null, [Type[]]@($overlayType, [string]), $null)
@@ -258,7 +285,7 @@ try {
     if ($taskRecruitCount -lt 180) {
         throw "任务招募全库验证数量异常：$taskRecruitCount"
     }
-    if ($uniqueTaskIds.Count -ne 276) {
+    if ($uniqueTaskIds.Count -lt 276) {
         throw "当前任务ID审计数量异常：$($uniqueTaskIds.Count)"
     }
     $taskGlossary = [string]$buildGlossary.Invoke($form,

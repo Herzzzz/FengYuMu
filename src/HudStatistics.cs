@@ -18,6 +18,9 @@ namespace MapleOverlay
         // Wall time the session has been running, paused time excluded. This is what the
         // "已刷" line reports, which is not the same as ExpSeconds (that only counts
         // intervals where experience was actually sampled).
+        private readonly System.Diagnostics.Stopwatch sessionClock = new System.Diagnostics.Stopwatch();
+        internal void TickClock() { if (Running) sessionClock.Start(); }
+        // Active sampling intervals used by the balance-rate calculation.
         internal double ElapsedSeconds;
         internal const int LiveSeconds=30;
 
@@ -184,16 +187,17 @@ namespace MapleOverlay
         internal void BreakBalanceInterval(){moneyBaseline=false;recentMoney.Clear();}
         internal void Start()
         {
+            sessionClock.Restart();
             supplies.Clear();Enabled=true;Paused=false;Revision++;Gap();
             CurrentExp=null;Balance=null;BalanceAt=DateTime.MinValue;moneyBaseline=false;
             ExperienceGain=0;NetMesos=0;ExpSeconds=MoneySeconds=ElapsedSeconds=0;
         }
-        internal void Stop(){Enabled=false;Paused=false;Revision++;}
-        internal void Pause(){if(Running){Paused=true;Revision++;}}
+        internal void Stop(){sessionClock.Stop();Enabled=false;Paused=false;Revision++;}
+        internal void Pause(){if(Running){sessionClock.Stop();Paused=true;Revision++;}}
         internal void Resume()
         {
             if(!Enabled || !Paused)return;
-            Paused=false;Revision++;Gap();BreakBalanceInterval();
+            sessionClock.Start();Paused=false;Revision++;Gap();BreakBalanceInterval();
         }
         internal void Toggle(){if(Enabled)Stop();else Start();}
         internal void TogglePause(){if(Paused)Resume();else Pause();}
@@ -304,7 +308,7 @@ namespace MapleOverlay
         internal string Progress {get{return CurrentExp==null?"—":CurrentExp.Percent.ToString("0.00",CultureInfo.InvariantCulture)+"%";}}
         internal string Net {get{return !Balance.HasValue?"—":(NetMesos>=0?"+":"")+NetMesos.ToString("#,0",CultureInfo.InvariantCulture);}}
         internal string Wallet {get{return Balance.HasValue?Balance.Value.ToString("#,0",CultureInfo.InvariantCulture):"待开背包";}}
-        internal string Duration {get{var t=TimeSpan.FromSeconds(ElapsedSeconds);return ((int)t.TotalHours).ToString("00")+":"+t.Minutes.ToString("00")+":"+t.Seconds.ToString("00");}}
+        internal string Duration {get{var t=sessionClock.Elapsed;return ((int)t.TotalHours).ToString("00")+":"+t.Minutes.ToString("00")+":"+t.Seconds.ToString("00");}}
         internal string State {get{return !Enabled?"已结束":Paused?"已暂停":"记录中";}}
         internal string Summary()
         {
