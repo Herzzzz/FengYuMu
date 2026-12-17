@@ -1273,6 +1273,7 @@ namespace MapleOverlay
         private readonly Panel dashboardPage = new BlueSurfacePanel();
         private readonly Panel aiPage = new BlueSurfacePanel();
         private readonly Panel aiHost = new Panel();
+        private Panel fashionPage;
         private readonly CheckBox supplySwitch=new CheckBox();
         private readonly CheckBox statsSwitch = new CheckBox();
         private readonly Button pauseStats = new BlueGlassButton();
@@ -1354,7 +1355,7 @@ namespace MapleOverlay
             overlay = owner;
             AutoScaleDimensions = new SizeF(96.0f, 96.0f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "枫语幕 v5.1";
+            Text = "枫语幕 v5.2";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
@@ -1438,6 +1439,8 @@ namespace MapleOverlay
             start.Click += delegate { ShowDashboardPage(); };
             Button picture=MakeButton("打开图片测试（无需登录游戏）",Point.Empty,new Size(360,42),false);
             picture.Click+=delegate{overlay.ShowImageTest();};
+            Button fashion = MakeButton("时装试衣间", Point.Empty, new Size(210, 36), false);
+            fashion.Click += delegate { ShowFashionPage(); };
             // Farming session controls, visible on the start page so they are not hidden in
             // the tray menu. The panel itself is click-through, so the buttons live here.
             Button statsStart=MakeButton("开始统计",Point.Empty,new Size(92,34),false);
@@ -1470,6 +1473,7 @@ namespace MapleOverlay
                 update.Location = new Point((startPage.ClientSize.Width - update.Width) / 2, 34);
                 picture.Width=Math.Max(100,Math.Min(360,startPage.ClientSize.Width-60));
                 picture.Location=new Point((startPage.ClientSize.Width-picture.Width)/2,110);
+                fashion.Location = new Point((startPage.ClientSize.Width - fashion.Width) / 2, picture.Bottom + 8);
                 int statsWidth=92+70+70+70+92+4*8;
                 int statsLeft=Math.Max(8,(startPage.ClientSize.Width-statsWidth)/2);
                 int statsTop=Math.Max(150,startPage.ClientSize.Height-46);
@@ -1485,6 +1489,7 @@ namespace MapleOverlay
             startPage.Resize += centerStart;
             picture.Anchor=AnchorStyles.Top|AnchorStyles.Left;
             startPage.Controls.Add(picture);
+            startPage.Controls.Add(fashion);
             startPage.Controls.Add(update);
             startPage.Controls.Add(start);
             startPage.Controls.Add(statsState);
@@ -1766,9 +1771,39 @@ namespace MapleOverlay
             startPage.Visible = page == startPage;
             dashboardPage.Visible = page == dashboardPage;
             aiPage.Visible = page == aiPage;
+            if (fashionPage != null) fashionPage.Visible = page == fashionPage;
             foreach (Control embedded in embeddedPages) embedded.Visible = page == embedded;
             currentPage = page;
             page.BringToFront();
+        }
+
+        internal void ShowFashionPage()
+        {
+            if (fashionPage == null)
+            {
+                fashionPage = new BlueSurfacePanel { Dock = DockStyle.Fill, Visible = false };
+                var studio = new FashionPage { Dock = DockStyle.Fill };
+                var original = new FashionSitePage { Dock = DockStyle.Fill, Visible = false };
+                var bar = new TableLayoutPanel { Dock = DockStyle.Top, ColumnCount = 3, RowCount = 1,
+                    Height = ScaleValue(36, currentLayoutScale) };
+                bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28));
+                bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 36));
+                bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 36));
+                var back = new BlueGlassButton { Text = "← 首页", Dock = DockStyle.Fill };
+                var live = new BlueGlassButton { Text = "本地试衣 / 实时染色", Dock = DockStyle.Fill };
+                var site = new BlueGlassButton { Text = "MSClassicFashion 原站", Dock = DockStyle.Fill };
+                back.Click += delegate { ShowStartPage(); };
+                live.Click += delegate { original.Hide(); studio.Show(); };
+                site.Click += delegate { studio.Hide(); original.Show(); };
+                bar.Controls.Add(back, 0, 0);
+                bar.Controls.Add(live, 1, 0);
+                bar.Controls.Add(site, 2, 0);
+                fashionPage.Controls.Add(studio);
+                fashionPage.Controls.Add(original);
+                fashionPage.Controls.Add(bar);
+                Controls.Add(fashionPage);
+            }
+            ShowPage(fashionPage);
         }
 
         internal void ShowEmbeddedPage(Form content, Action completed)

@@ -2,6 +2,8 @@
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Threading.Tasks;
+using Microsoft.Web.WebView2.Core;
 
 namespace MapleOverlay
 {
@@ -9,6 +11,29 @@ namespace MapleOverlay
     {
         private static readonly Assembly App = typeof(EquipmentWebAssets).Assembly;
         private static string installed;
+        private static readonly object Gate = new object();
+        private static Task<string> loader;
+
+        internal static Task<string> PrepareLoaderAsync()
+        {
+            lock (Gate)
+            {
+                if (loader == null || loader.IsFaulted || loader.IsCanceled)
+                    loader = Task.Run(new Func<string>(PrepareLoader));
+                return loader;
+            }
+        }
+
+        private static string PrepareLoader()
+        {
+            string assets = Prepare();
+            string arch = Environment.Is64BitProcess
+                ? (String.Equals(Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE"), "ARM64",
+                    StringComparison.OrdinalIgnoreCase) ? "arm64" : "x64")
+                : "x86";
+            CoreWebView2Environment.SetLoaderDllFolderPath(Path.Combine(assets, arch));
+            return assets;
+        }
         internal static void Register()
         {
             AppDomain.CurrentDomain.AssemblyResolve += delegate(object sender, ResolveEventArgs args) {
@@ -21,7 +46,7 @@ namespace MapleOverlay
             };
         }
 
-        internal static string Prepare()
+        private static string Prepare()
         {
             if (installed != null) return installed;
             string root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "运行临时", "装备识别");

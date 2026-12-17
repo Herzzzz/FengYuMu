@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>枫语幕 · 时装试衣间</title>
+<style>
+:root{font:13px/1.45 'Microsoft YaHei UI',sans-serif;color:#1c344e;background:#edf4fc;color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;padding:12px;max-width:1250px;margin-inline:auto}
+button,input,select{font:inherit;color:inherit}
+button,select,input:not([type=checkbox],[type=range]){border:1px solid #c4d4e6;background:#fff;border-radius:7px;padding:6px 8px;min-width:0}
+button{cursor:pointer}
+:focus-visible{outline:2px solid #2776be;outline-offset:1px}
+button:hover{border-color:#6393c6}
+button:disabled{opacity:.55;cursor:default}
+button[aria-pressed=true],.primary{background:#24558b;color:#fff;border-color:#24558b}
+h2,h3,p{margin:0}
+h2{font-size:17px}
+h3{font-size:13px}
+small,.muted{color:#516a84}
+.top,.tools,.filters,.look-controls,.pager,.section-title{display:flex;align-items:center;gap:7px}
+.top,.section-title,.pager{justify-content:space-between}
+#syncStatus,#renderStatus,#saveStatus{overflow-wrap:anywhere}
+#syncStatus{margin:4px 0 8px;min-height:19px}
+.slots{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:6px}
+.slots button,.outfit button,.entry{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tools{margin-bottom:9px;flex-wrap:wrap}
+#name{flex:1;min-width:90px}
+.workspace{display:grid;grid-template-columns:minmax(178px,1.4fr) minmax(0,1fr);gap:8px}
+.panel{background:#f9fcff;border:1px solid #d3e0ee;border-radius:10px;padding:8px;min-width:0}
+.preview{position:relative;background:radial-gradient(ellipse at 50% 70%,#fafdff 0,#e9f2fb 75%);border-radius:7px;overflow:hidden}
+#actor{width:100%;height:316px;display:block;image-rendering:pixelated}
+#renderStatus{min-height:18px;margin:3px 0}
+.look-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
+.look-controls select,.filters input,.filters select{width:100%}
+#zoom,#seek{width:100%;margin:3px 0 0}
+.preview-option{display:grid;grid-template-columns:auto 1fr;gap:4px;align-items:center;color:#516a84;font-size:11px}
+.preview-option input{min-width:0;accent-color:#326caa}
+.filters{margin:5px 0}
+.filters > *{min-width:0}
+#dyeOnlyLabel{white-space:nowrap;display:inline-flex;align-items:center;gap:2px}
+#dyeOnly{margin:0}
+.entries{display:grid;gap:3px;min-height:96px;align-content:start}
+.entry{padding:3px 4px;text-align:left;display:flex;align-items:center;gap:4px;min-height:46px;width:100%;border-color:transparent}
+.entry span{overflow:hidden;text-overflow:ellipsis}
+.entry .dyeable{color:#426f98;font-size:10px;margin-left:auto;flex:none}
+.entry .new-item{background:#e3effd;color:#1d568d;border-radius:4px;padding:0 4px;font-size:10px;flex:none}
+.entry img{object-fit:contain;image-rendering:pixelated;width:42px;height:38px;flex:none}
+.pager{margin-top:4px}
+.pager button{padding:2px 7px}
+#outfitPanel{margin-top:8px}
+.outfit{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
+.outfit button{max-width:100%;padding:3px 6px}
+.editor{margin-top:7px;border-top:1px solid #e0e8f1;padding-top:5px}
+.editor:empty{display:none}
+.slider{display:grid;grid-template-columns:40px minmax(60px,1fr) 38px;gap:4px;align-items:center}
+.slider input{width:100%;margin:0;accent-color:#326caa}
+.slider output{text-align:right;font-variant-numeric:tabular-nums}
+.credit{margin-top:5px;font-size:11px}
+[hidden]{display:none!important}
+@media(max-width:340px){.workspace{grid-template-columns:1fr}}
+@media(min-width:700px){
+ body{padding:18px}
+ .workspace{grid-template-columns:minmax(240px,.92fr) minmax(0,1.2fr)}
+ #actor{height:510px}
+ .entries{grid-template-columns:repeat(2,minmax(0,1fr));min-height:186px}
+ .entry{min-height:46px}
+}
+</style>
+<script defer src="/studio.js"></script>
+</head>
+<body>
+<div class="top"><h2>时装试衣间</h2><button id="sync" class="primary">更新时装</button></div>
+<p id="syncStatus" class="muted" role="status">正在读取本机目录…</p>
+<nav id="slots" class="slots" aria-label="三个角色存档"></nav>
+<div class="tools">
+    <input id="name" maxlength="30" placeholder="角色名称" aria-label="角色名称">
+    <button id="remember">记住搭配</button><button id="restore">恢复搭配</button>
+</div>
+<p id="saveStatus" role="status" hidden></p>
+<main class="workspace">
+    <section class="panel" aria-label="角色预览">
+        <div class="preview"><canvas id="actor" aria-label="当前角色"></canvas></div>
+        <p id="renderStatus" class="muted" role="status"></p>
+        <div class="look-controls">
+            <select id="skin" aria-label="肤色" title="肤色"></select>
+            <select id="pose" aria-label="动作" title="动作"></select>
+            <select id="expression" aria-label="表情" title="表情"></select>
+            <button id="motion" aria-pressed="true">暂停动作</button>
+        </div>
+        <label class="preview-option">进度<input id="seek" type="range" min="0" max="999" value="0"></label>
+        <label class="preview-option">缩放<input id="zoom" type="range" min="1" max="10" step="1" value="4"></label>
+    </section>
+    <section class="panel" aria-label="时装目录">
+        <div class="section-title"><h3>时装目录</h3><small id="count"></small></div>
+        <div class="filters"><input id="search" type="search" placeholder="名称 / 道具 ID" aria-label="查找时装"></div>
+        <div class="filters">
+            <select id="category" aria-label="时装部位"></select>
+            <label id="dyeOnlyLabel"><input type="checkbox" id="dyeOnly">仅可染</label>
+        </div>
+        <div class="entries" id="entries"></div>
+        <div class="pager"><button id="prev" aria-label="上一页">‹</button><small id="pageLabel"></small><button id="next" aria-label="下一页">›</button></div>
+    </section>
+</main>
+<section class="panel" id="outfitPanel">
+    <div class="section-title"><h3>当前搭配</h3><small id="outfitHint">选择已穿部位以调整</small></div>
+    <div id="outfit" class="outfit"></div>
+    <div id="editor" class="editor"></div>
+</section>
+<p class="credit muted">资料源 MSClassicFashion · 游戏美术 © Nexon</p>
+</body>
+</html>

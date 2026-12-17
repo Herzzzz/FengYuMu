@@ -102,7 +102,7 @@ namespace MapleOverlay
             internal IWebProxy Proxy;
         }
 
-        internal const string RunningTag = "v5.1";
+        internal const string RunningTag = "v5.2";
         private const string ReleaseTagsUrl = "https://api.github.com/repos/Herzzzz/FengYuMu/releases/tags/";
         private const string LatestReleasePage =
             "https://github.com/Herzzzz/FengYuMu/releases/latest";

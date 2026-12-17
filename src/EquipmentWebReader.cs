@@ -13,7 +13,6 @@ namespace MapleOverlay
     internal sealed class EquipmentWebReader : IDisposable
     {
         private const string Origin = "https://equipment.fym.invalid";
-        private static bool loaderSet;
         private CoreWebView2Controller controller;
         private bool disposed;
         private int generation;
@@ -22,14 +21,8 @@ namespace MapleOverlay
         private TaskCompletionSource<string> pending;
         private async Task OpenAsync(IntPtr owner,int opening)
         {
-            string assets = await Task.Run(new Func<string>(EquipmentWebAssets.Prepare));
+            string assets = await EquipmentWebAssets.PrepareLoaderAsync();
             if (disposed || opening!=generation) throw new ObjectDisposedException("EquipmentWebReader");
-            if (!loaderSet) {
-                string arch = Environment.Is64BitProcess ?
-                    (String.Equals(Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE"), "ARM64", StringComparison.OrdinalIgnoreCase) ? "arm64" : "x64") : "x86";
-                CoreWebView2Environment.SetLoaderDllFolderPath(Path.Combine(assets, arch));
-                loaderSet = true;
-            }
             string profile = Path.Combine(Path.GetDirectoryName(assets), "浏览器数据");
             var env = await CoreWebView2Environment.CreateAsync(null, profile, null);
             if (disposed || opening!=generation) throw new ObjectDisposedException("EquipmentWebReader");
